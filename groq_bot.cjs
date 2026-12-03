@@ -1,0 +1,1271 @@
+'use strict';
+// =============================================================================
+//  GroqAI - autonomous Minecraft survival bot
+//  Mineflayer 1.21.4 + mineflayer-pathfinder + vec3, chat brain = Groq API
+//  Run:  cd ~/mindcraft && node groq_bot.cjs
+//
+//  Design rules (to keep it smooth on a phone):
+//   * ONE brain loop, NO setInterval. Everything is a cancellable async task.
+//   * Every long task re-checks `epoch` (cancel token) and runs instincts via guard().
+//   * Low pathfinder thinkTimeout/tickTimeout, every goto has its own timeout.
+// =============================================================================
+const fs = require('fs');
+const path = require('path');
+const mineflayer = require('mineflayer');
+const { pathfinder, Movements, goals } = require('mineflayer-pathfinder');
+const { Vec3 } = require('vec3');
+const { GoalNear, GoalBlock, GoalGetToBlock, GoalFollow, GoalXZ } = goals;
+
+// ------------------------------------------------------------------ config --
+const CONFIG = {
+  host: '127.0.0.1',
+  port: 25565,
+  username: 'GroqAI',
+  version: '1.21.4',
+  owner: 'NotColdy',
+  model: 'openai/gpt-oss-120b',
+  groqUrl: 'https://api.groq.com/openai/v1/chat/completions',
+  thinkTimeout: 2000, // ms the pathfinder may think (default 5000) - low = less lag
+  tickTimeout: 20,    // ms of A* work per game tick (default 40)
+  autoStart: false,   // start in autonomous mode right after spawn
+  reconnectDelay: 5000,
+};
+
+function loadKey() {
+  try {
+    const k = JSON.parse(fs.readFileSync(path.join(__dirname, 'keys.json'), 'utf8'));
+    if (k.GROQCLOUD_API_KEY) return k.GROQCLOUD_API_KEY;
+  } catch (e) { /* fall through */ }
+  return process.env.GROQCLOUD_API_KEY || null;
+}
+
+// ------------------------------------------------------------------ globals --
+let bot = null;
+let mcData = null;
+let moves = null;      // normal movements (can dig)
+let safeMoves = null;  // fighting movements (never digs -> no tunnelling to cave mobs)
+let runId = 0;
+let LOG_IDS = [];
+
+const S = {};
+function resetState() {
+  Object.assign(S, {
+    epoch: 0, queue: [], follow: null, auto: S.auto || false, current: 'idle',
+    dead: false, offline: false, trail: [], mineDir: null,
+    bad: new Set(), ignore: new Map(), inInstinct: false,
+    lastArmor: 0, nextEat: 0, noLootUntil: 0, recover: null, deaths: [],
+    stageFails: {}, skipUntil: {}, lastStage: '', runningAuto: false,
+    llmQueue: [], llmBusy: false, history: [], placedTable: null,
+    lastChatKey: '', lastChatAt: 0,
+  });
+}
+resetState();
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = (...a) => console.log(new Date().toLocaleTimeString(), ...a);
+const vkey = (v) => `${v.x},${v.y},${v.z}`;
+const clamp = (n, lo, hi, d) => {
+  n = Number(n);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : d;
+};
+class Cancel extends Error { constructor() { super('cancelled'); this.name = 'Cancel'; } }
+
+// -------------------------------------------------------------------- chat --
+const chatQ = [];
+let chatBusy = false;
+function say(msg) {
+  const text = String(msg == null ? '' : msg).replace(/\s+/g, ' ').trim();
+  if (!text) return;
+  log('[say]', text);
+  for (let i = 0; i < text.length; i += 200) chatQ.push(text.slice(i, i + 200).replace(/^\/+/, ''));
+  pumpChat();
+}
+async function pumpChat() {
+  if (chatBusy) return;
+  chatBusy = true;
+  try {
+    while (chatQ.length) {
+      const m = chatQ.shift();
+      try { bot.chat(m); } catch (e) { /* ignore */ }
+      await sleep(900); // stay under Paper's chat-spam limit
+    }
+  } finally { chatBusy = false; }
+}
+
+// ---------------------------------------------------------- cancel / guard --
+function cancelCurrent() {
+  S.epoch++;
+  try { bot.pathfinder.stop(); } catch (e) { /* ignore */ }
+  try { bot.clearControlStates(); } catch (e) { /* ignore */ }
+}
+function check(my) { if (my !== S.epoch) throw new Cancel(); }
+async function guard(my) { check(my); await instincts(my); check(my); }
+async function sleepGuard(ms, my) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { await sleep(Math.min(500, end - Date.now())); await guard(my); }
+}
+
+// ----------------------------------------------------------- inventory etc --
+const invItems = () => bot.inventory.items();
+const count = (name) => invItems().filter((i) => i.name === name).reduce((a, i) => a + i.count, 0);
+const countRe = (re) => invItems().filter((i) => re.test(i.name)).reduce((a, i) => a + i.count, 0);
+const planksTotal = () => countRe(/_planks$/);
+const cobbleTotal = () => count('cobblestone') + count('cobbled_deepslate') + count('blackstone');
+const idsOf = (names) => names.map((n) => mcData.blocksByName[n] && mcData.blocksByName[n].id).filter((x) => x !== undefined);
+
+function inventorySummary() {
+  const m = {};
+  for (const i of invItems()) m[i.name] = (m[i.name] || 0) + i.count;
+  return m;
+}
+function inventoryLine() {
+  const e = Object.entries(inventorySummary()).map(([k, v]) => `${v} ${k}`);
+  return e.length ? `Inventory: ${e.join(', ')}` : 'My inventory is empty.';
+}
+
+// tools & durability ---------------------------------------------------------
+const TIERS = ['wooden', 'stone', 'iron', 'diamond', 'netherite'];
+const MAX_DUR = { wooden: 59, stone: 131, iron: 250, golden: 32, diamond: 1561, netherite: 2031 };
+const TOOL_RE = /^(wooden|stone|iron|diamond|netherite)_(pickaxe|axe|sword|shovel|hoe)$/;
+const TOOL_COST = { pickaxe: 3, axe: 3, sword: 2, shovel: 1, hoe: 2 };
+const TOOL_STICKS = { pickaxe: 2, axe: 2, sword: 1, shovel: 2, hoe: 2 };
+const ARMOR_COST = { helmet: 5, chestplate: 8, leggings: 7, boots: 4 };
+const WORN = 12; // a tool with fewer uses left than this counts as "worn out"
+
+function durLeft(item) {
+  const tier = item.name.split('_')[0];
+  const max = MAX_DUR[tier];
+  if (!max) return Infinity;
+  return max - (item.durabilityUsed || 0);
+}
+function toolTier(type) {
+  let best = -1;
+  for (const it of invItems()) {
+    const m = it.name.match(TOOL_RE);
+    if (!m || m[2] !== type || durLeft(it) < WORN) continue;
+    best = Math.max(best, TIERS.indexOf(m[1]));
+  }
+  return best;
+}
+
+// armor ----------------------------------------------------------------------
+const ARMOR_SLOTS = { helmet: ['head', 5], chestplate: ['torso', 6], leggings: ['legs', 7], boots: ['feet', 8] };
+const ARMOR_RANK = { leather: 1, golden: 2, chainmail: 3, iron: 4, diamond: 5, netherite: 6 };
+function armorRank(item) {
+  if (!item) return 0;
+  const m = item.name.match(/^(leather|golden|chainmail|iron|diamond|netherite)_(helmet|chestplate|leggings|boots)$/);
+  return m ? ARMOR_RANK[m[1]] : 0;
+}
+function bestArmorRank(piece) {
+  let r = armorRank(bot.inventory.slots[ARMOR_SLOTS[piece][1]]);
+  for (const it of invItems()) if (it.name.endsWith('_' + piece)) r = Math.max(r, armorRank(it));
+  return r;
+}
+const armorComplete = (rank) => Object.keys(ARMOR_SLOTS).every((p) => bestArmorRank(p) >= rank);
+async function equipArmor() {
+  let did = false;
+  for (const [piece, [dest, slot]] of Object.entries(ARMOR_SLOTS)) {
+    const cur = armorRank(bot.inventory.slots[slot]);
+    let best = null; let br = cur;
+    for (const it of invItems()) {
+      if (!it.name.endsWith('_' + piece)) continue;
+      const r = armorRank(it);
+      if (r > br) { best = it; br = r; }
+    }
+    if (best) { try { await bot.equip(best, dest); did = true; } catch (e) { /* ignore */ } }
+  }
+  return did;
+}
+
+// food -----------------------------------------------------------------------
+const BAD_FOOD = new Set(['rotten_flesh', 'spider_eye', 'poisonous_potato', 'pufferfish', 'golden_apple',
+  'enchanted_golden_apple', 'chorus_fruit', 'suspicious_stew', 'ominous_bottle']);
+const foodItems = () => invItems().filter((i) => mcData.foodsByName[i.name] && !BAD_FOOD.has(i.name));
+async function eatIfNeeded() {
+  if (Date.now() < S.nextEat) return false;
+  const hungry = bot.food <= 14 || (bot.health < 14 && bot.food < 20);
+  if (!hungry) return false;
+  const foods = foodItems();
+  if (!foods.length) return false;
+  const missing = 20 - bot.food;
+  foods.sort((a, b) => mcData.foodsByName[b.name].foodPoints - mcData.foodsByName[a.name].foodPoints);
+  const pick = foods.find((f) => mcData.foodsByName[f.name].foodPoints <= missing) || foods[foods.length - 1];
+  try { await bot.equip(pick, 'hand'); await bot.consume(); return true; } catch (e) {
+    S.nextEat = Date.now() + 3000; log('[eat]', e.message); return false;
+  }
+}
+
+// ----------------------------------------------------------- block helpers --
+const ZERO = new Vec3(0, 0, 0);
+const NEIGH = [new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 1, 0), new Vec3(0, -1, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1)];
+const DIRS = [new Vec3(1, 0, 0), new Vec3(0, 0, 1), new Vec3(-1, 0, 0), new Vec3(0, 0, -1)];
+const isLiquid = (b) => !!b && (b.name === 'water' || b.name === 'lava');
+function hazardNear(pos) {
+  for (const d of [ZERO, ...NEIGH]) {
+    const b = bot.blockAt(pos.plus(d));
+    if (b && (b.name === 'lava' || b.name === 'water' || b.name === 'magma_block')) return true;
+  }
+  return false;
+}
+function isExposed(p) {
+  return NEIGH.some((d) => { const b = bot.blockAt(p.plus(d)); return b && b.boundingBox === 'empty' && !isLiquid(b); });
+}
+function canHarvestAny(block) {
+  if (!block.harvestTools) return true;
+  if (block.canHarvest(null)) return true;
+  return invItems().some((it) => TOOL_RE.test(it.name) && durLeft(it) >= 3 && block.canHarvest(it.type));
+}
+async function equipForBlock(block) {
+  let best = null;
+  let bestT = block.canHarvest(null) ? block.digTime(null, false, false, false) : Infinity;
+  for (const it of invItems()) {
+    if (!TOOL_RE.test(it.name) || durLeft(it) < 3 || !block.canHarvest(it.type)) continue;
+    const t = block.digTime(it.type, false, false, false);
+    if (t < bestT) { bestT = t; best = it; }
+  }
+  if (best && (!bot.heldItem || bot.heldItem.type !== best.type)) { try { await bot.equip(best, 'hand'); } catch (e) { /* ignore */ } }
+}
+async function digBlock(block, my) {
+  check(my);
+  if (!block || !block.diggable) return false;
+  await equipForBlock(block);
+  try { await bot.dig(block, true); return true; } catch (e) {
+    check(my); log('[dig]', block.name, e.message); return false;
+  }
+}
+async function clearCell(c, my) { // dig until empty (handles falling gravel/sand)
+  for (let i = 0; i < 3; i++) {
+    const b = bot.blockAt(c);
+    if (!b) return false;
+    if (b.boundingBox !== 'block') return true;
+    if (!(await digBlock(b, my))) return false;
+    await sleep(60);
+  }
+  const b = bot.blockAt(c);
+  return !!b && b.boundingBox !== 'block';
+}
+
+// ------------------------------------------------------------- movement ----
+function setupMovements() {
+  moves = new Movements(bot, mcData);
+  moves.canDig = true;
+  moves.allowSprinting = true;
+  moves.allowParkour = true;
+  moves.allow1by1towers = true;
+  moves.maxDropDown = 4;
+  safeMoves = new Movements(bot, mcData);
+  safeMoves.canDig = false;
+  safeMoves.allowSprinting = true;
+  safeMoves.allowParkour = true;
+  safeMoves.maxDropDown = 4;
+  bot.pathfinder.setMovements(moves);
+  bot.pathfinder.thinkTimeout = CONFIG.thinkTimeout;
+  bot.pathfinder.tickTimeout = CONFIG.tickTimeout;
+}
+async function goTo(goal, my, timeout = 20000) {
+  check(my);
+  let timer = null;
+  try {
+    const p = bot.pathfinder.goto(goal);
+    p.catch(() => {});
+    const t = new Promise((_, rej) => {
+      timer = setTimeout(() => { try { bot.pathfinder.stop(); } catch (e) { /* ignore */ } rej(new Error('goto timeout')); }, timeout);
+    });
+    await Promise.race([p, t]);
+    return true;
+  } catch (e) {
+    check(my);
+    return false;
+  } finally { clearTimeout(timer); }
+}
+async function jiggle() { // tiny unstuck wiggle
+  try {
+    bot.setControlState('jump', true);
+    bot.setControlState(Math.random() < 0.5 ? 'left' : 'right', true);
+    bot.setControlState('forward', true);
+    await sleep(500);
+  } finally { try { bot.clearControlStates(); } catch (e) { /* ignore */ } }
+}
+async function withSafeMoves(fn) {
+  bot.pathfinder.setMovements(safeMoves);
+  try { return await fn(); } finally {
+    try { bot.pathfinder.setGoal(null); bot.pathfinder.setMovements(moves); } catch (e) { /* ignore */ }
+  }
+}
+async function explore(my, dist = 40) {
+  if (bot.entity.position.y < 52 && S.trail.length > 1) await goToSurface(my);
+  S.bad.clear();
+  const a = Math.random() * Math.PI * 2;
+  const p = bot.entity.position;
+  const ok = await goTo(new GoalXZ(Math.floor(p.x + Math.cos(a) * dist), Math.floor(p.z + Math.sin(a) * dist)), my, 25000);
+  if (!ok) await jiggle();
+  return ok;
+}
+async function goToSurface(my) {
+  let fails = 0;
+  while (S.trail.length > 1 && fails < 4) {
+    await guard(my);
+    const idx = Math.max(0, S.trail.length - 12);
+    const t = S.trail[idx];
+    const ok = await goTo(new GoalNear(t.x, t.y, t.z, 1), my, 20000);
+    if (ok) { S.trail.length = idx + 1; fails = 0; } else { fails++; await jiggle(); }
+  }
+  if (fails < 4) S.trail = [];
+  return bot.entity.position.y > 50;
+}
+async function mineBlockAt(pos, my, reach = 4.2) {
+  const block = bot.blockAt(pos);
+  if (!block || block.name === 'air') return true;
+  if (!canHarvestAny(block)) return false;
+  const near = () => bot.entity.position.offset(0, 1.62, 0).distanceTo(pos.offset(0.5, 0.5, 0.5)) <= reach;
+  if (!near()) {
+    const ok = await goTo(new GoalGetToBlock(pos.x, pos.y, pos.z), my, 25000);
+    if (!ok && !near()) { await jiggle(); return false; }
+  }
+  const b2 = bot.blockAt(pos);
+  if (!b2 || b2.name === 'air') return true;
+  return digBlock(b2, my);
+}
+
+// ----------------------------------------------------------- loot instinct --
+function isDrop(e) {
+  // modern mineflayer: name 'item'; older versions: type 'object'
+  return !!e && !!e.position && (e.name === 'item' || e.displayName === 'Item' || (e.type === 'object' && e.objectType === 'Item'));
+}
+function nearestDrop(maxDist = 12) {
+  let best = null; let bd = 1e9; const now = Date.now();
+  for (const e of Object.values(bot.entities)) {
+    if (!isDrop(e) || (S.ignore.get(e.id) || 0) > now) continue;
+    if (Math.abs(e.position.y - bot.entity.position.y) > 6) continue;
+    const d = bot.entity.position.distanceTo(e.position);
+    if (d < maxDist && d < bd) { bd = d; best = e; }
+  }
+  return best;
+}
+async function lootNearby(my, maxDist = 12, maxItems = 8) {
+  for (let n = 0; n < maxItems; n++) {
+    const d = nearestDrop(maxDist);
+    if (!d) break;
+    check(my);
+    const p = d.position;
+    const ok = await goTo(new GoalNear(p.x, p.y, p.z, 1), my, 8000);
+    await sleep(120);
+    if (!ok || bot.entities[d.id]) S.ignore.set(d.id, Date.now() + 20000);
+  }
+}
+
+// ------------------------------------------------------------- combat -------
+const HOSTILE = new Set(['zombie', 'zombie_villager', 'husk', 'drowned', 'skeleton', 'stray', 'bogged', 'creeper',
+  'spider', 'cave_spider', 'witch', 'slime', 'phantom', 'pillager', 'vindicator', 'vex', 'silverfish', 'breeze']);
+const ANIMALS = new Set(['cow', 'pig', 'sheep', 'chicken', 'rabbit', 'mooshroom']);
+
+function hasLineOfSight(e) {
+  try {
+    const from = bot.entity.position.offset(0, 1.62, 0);
+    const to = e.position.offset(0, (e.height || 1.6) * 0.8, 0);
+    const dir = to.minus(from);
+    const dist = dir.norm();
+    if (dist < 0.5) return true;
+    return !bot.world.raycast(from, dir.normalize(), dist);
+  } catch (err) { return true; }
+}
+function isThreat(e) {
+  if (!e || !e.position || e === bot.entity || !HOSTILE.has(e.name)) return false;
+  if ((S.ignore.get(e.id) || 0) > Date.now()) return false;
+  const d = bot.entity.position.distanceTo(e.position);
+  if (d > 16) return false;
+  if (d <= 5) return true; // always defend yourself
+  const dy = e.position.y - bot.entity.position.y;
+  if (dy < -2 || dy > 4) return false; // below/above us = cave mob, leave it alone
+  return hasLineOfSight(e);
+}
+function nearestThreat() {
+  let best = null; let bd = 1e9;
+  for (const e of Object.values(bot.entities)) {
+    if (!isThreat(e)) continue;
+    const d = bot.entity.position.distanceTo(e.position);
+    if (d < bd) { bd = d; best = e; }
+  }
+  return best;
+}
+function nearestEntityNamed(names, maxDist) {
+  let best = null; let bd = 1e9;
+  for (const e of Object.values(bot.entities)) {
+    if (e === bot.entity || !e.position || e.type === 'player') continue;
+    if (!(names instanceof Set ? names.has(e.name) : e.name === names)) continue;
+    if ((S.ignore.get(e.id) || 0) > Date.now()) continue;
+    const d = bot.entity.position.distanceTo(e.position);
+    if (d < maxDist && d < bd) { bd = d; best = e; }
+  }
+  return best;
+}
+async function equipWeapon() {
+  let best = null; let bs = -1;
+  for (const it of invItems()) {
+    const m = it.name.match(TOOL_RE);
+    if (!m || (m[2] !== 'sword' && m[2] !== 'axe') || durLeft(it) < 3) continue;
+    const s = TIERS.indexOf(m[1]) * 2 + (m[2] === 'sword' ? 1 : 0);
+    if (s > bs) { bs = s; best = it; }
+  }
+  if (best && (!bot.heldItem || bot.heldItem.type !== best.type)) { try { await bot.equip(best, 'hand'); } catch (e) { /* ignore */ } }
+}
+async function engage(mob, my, maxMs = 12000) {
+  const t0 = Date.now(); let lastHit = 0;
+  await equipWeapon();
+  bot.pathfinder.setGoal(new GoalFollow(mob, 2), true);
+  try {
+    while (Date.now() - t0 < maxMs) {
+      check(my);
+      const e = bot.entities[mob.id];
+      if (!e || !e.position) return true; // despawned / killed
+      const d = bot.entity.position.distanceTo(e.position);
+      if (d > 24) break;
+      if (d < 3.2 && Date.now() - lastHit > 600) {
+        await bot.lookAt(e.position.offset(0, (e.height || 1.6) * 0.8, 0), true);
+        bot.attack(e);
+        lastHit = Date.now();
+      }
+      await sleep(80);
+    }
+  } finally { try { bot.pathfinder.setGoal(null); } catch (e) { /* ignore */ } }
+  S.ignore.set(mob.id, Date.now() + 25000);
+  return false;
+}
+async function fightMobs(my, maxMs = 30000) {
+  const t0 = Date.now();
+  await withSafeMoves(async () => {
+    let mob;
+    while (Date.now() - t0 < maxMs && (mob = nearestThreat())) await engage(mob, my);
+  });
+}
+async function huntFood(my) {
+  let tries = 0;
+  while (foodItems().length < 3 && tries++ < 8) {
+    await guard(my);
+    const target = nearestEntityNamed(ANIMALS, 40);
+    if (!target) { await explore(my, 35); continue; }
+    await withSafeMoves(() => engage(target, my, 15000));
+    await sleep(200);
+    await lootNearby(my, 8, 6);
+  }
+  return foodItems().length > 0;
+}
+
+// ------------------------------------------------------------- instincts ----
+async function instincts(my) {
+  if (S.inInstinct || S.dead || !bot.entity) return false;
+  S.inInstinct = true;
+  let acted = false;
+  try {
+    if (Date.now() - S.lastArmor > 5000) { S.lastArmor = Date.now(); if (await equipArmor()) acted = true; }
+    if (await eatIfNeeded()) acted = true;
+    if (nearestThreat()) { await fightMobs(my); acted = true; }
+    if (Date.now() > S.noLootUntil && nearestDrop(7)) { await lootNearby(my, 7, 5); acted = true; }
+  } finally { S.inInstinct = false; }
+  return acted;
+}
+
+// ---------------------------------------------------------- ore knowledge ---
+const ORES = {
+  coal:     { blocks: ['coal_ore', 'deepslate_coal_ore'],         drop: 'coal',         tier: 0, y: 16 },
+  iron:     { blocks: ['iron_ore', 'deepslate_iron_ore'],         drop: 'raw_iron',     tier: 1, y: 16 },
+  copper:   { blocks: ['copper_ore', 'deepslate_copper_ore'],     drop: 'raw_copper',   tier: 1, y: 48 },
+  lapis:    { blocks: ['lapis_ore', 'deepslate_lapis_ore'],       drop: 'lapis_lazuli', tier: 1, y: 0 },
+  gold:     { blocks: ['gold_ore', 'deepslate_gold_ore'],         drop: 'raw_gold',     tier: 2, y: -16 },
+  redstone: { blocks: ['redstone_ore', 'deepslate_redstone_ore'], drop: 'redstone',     tier: 2, y: -58 },
+  diamond:  { blocks: ['diamond_ore', 'deepslate_diamond_ore'],   drop: 'diamond',      tier: 2, y: -58 },
+  emerald:  { blocks: ['emerald_ore', 'deepslate_emerald_ore'],   drop: 'emerald',      tier: 2, y: null }, // mountains only
+};
+function scanOres(keys, maxDist = 20, exposedOnly = true, needHarvest = true) {
+  const names = [];
+  for (const k of keys) if (ORES[k]) names.push(...ORES[k].blocks);
+  const ids = idsOf(names);
+  if (!ids.length) return [];
+  const out = [];
+  for (const p of bot.findBlocks({ matching: ids, maxDistance: maxDist, count: 48 })) {
+    if (S.bad.has(vkey(p)) || hazardNear(p)) continue;
+    if (exposedOnly && !isExposed(p)) continue;
+    if (needHarvest) { const b = bot.blockAt(p); if (!b || !canHarvestAny(b)) continue; }
+    out.push(p);
+  }
+  return out;
+}
+
+// ------------------------------------------------- staircase / branch mine --
+async function stairStep(dirIdx, my) { // one step diagonally down
+  const dir = DIRS[dirIdx];
+  const p = bot.entity.position.floored();
+  const nx = p.plus(dir);
+  const cells = [nx.offset(0, 1, 0), nx, nx.offset(0, -1, 0)];
+  const floor = bot.blockAt(nx.offset(0, -2, 0));
+  if (!floor) return 'unloaded';
+  if (floor.boundingBox !== 'block' || isLiquid(floor)) return 'blocked';
+  if (cells.some((c) => hazardNear(c))) return 'hazard';
+  for (const c of cells) if (!(await clearCell(c, my))) return 'blocked';
+  if (cells.some((c) => hazardNear(c))) return 'hazard';
+  const ok = await goTo(new GoalBlock(nx.x, nx.y - 1, nx.z), my, 8000);
+  if (!ok) return 'stuck';
+  S.trail.push(bot.entity.position.clone());
+  return 'ok';
+}
+async function descendTo(targetY, my) {
+  let dir = S.mineDir == null ? Math.floor(Math.random() * 4) : S.mineDir;
+  let fails = 0;
+  if (!S.trail.length) S.trail.push(bot.entity.position.clone());
+  while (bot.entity.position.y > targetY + 0.5) {
+    await guard(my);
+    const r = await stairStep(dir, my);
+    if (r === 'ok') { fails = 0; continue; }
+    log('[stairs]', r);
+    if (++fails >= 6) return false;
+    dir = (dir + 1) % 4;
+  }
+  S.mineDir = dir;
+  return true;
+}
+async function bridge(ref, dir) {
+  const item = invItems().find((i) => ['cobblestone', 'cobbled_deepslate', 'dirt', 'stone', 'netherrack'].includes(i.name));
+  if (!item || !ref || ref.boundingBox !== 'block') return false;
+  try { await bot.equip(item, 'hand'); await bot.placeBlock(ref, dir); return true; } catch (e) { return false; }
+}
+async function tunnelStep(dirIdx, my) { // one block forward, 2 high
+  const dir = DIRS[dirIdx];
+  const p = bot.entity.position.floored();
+  const nx = p.plus(dir);
+  const cells = [nx.offset(0, 1, 0), nx];
+  const below = nx.offset(0, -1, 0);
+  if (cells.some((c) => hazardNear(c)) || hazardNear(below)) return 'hazard';
+  for (const c of cells) if (!(await clearCell(c, my))) return 'blocked';
+  const floor = bot.blockAt(below);
+  if (!floor) return 'unloaded';
+  if (isLiquid(floor)) return 'hazard';
+  if (floor.boundingBox !== 'block') {
+    if (!(await bridge(bot.blockAt(p.offset(0, -1, 0)), dir))) return 'blocked';
+  }
+  if (cells.some((c) => hazardNear(c))) return 'hazard';
+  const ok = await goTo(new GoalBlock(nx.x, nx.y, nx.z), my, 8000);
+  if (!ok) return 'stuck';
+  S.trail.push(bot.entity.position.clone());
+  return 'ok';
+}
+
+// Collect ore until inventory holds `goal` of its drop item.
+async function getOre(oreKey, goal, my) {
+  const info = ORES[oreKey];
+  if (!info) return false;
+  const have = () => count(info.drop);
+  const lane = { dir: S.mineDir == null ? Math.floor(Math.random() * 4) : S.mineDir, run: 0, shifting: 0, fails: 0, total: 0 };
+  lane.side = (lane.dir + 1) % 4;
+  let searches = 0; let announced = false;
+  while (have() < goal) {
+    await guard(my);
+    // 1) exposed vein in range
+    let spots = scanOres([oreKey], 24, true);
+    if (!spots.length && oreKey !== 'coal' && count('coal') < 8) spots = scanOres(['coal'], 10, true); // free fuel
+    if (spots.length) {
+      if (!(await mineBlockAt(spots[0], my))) S.bad.add(vkey(spots[0]));
+      continue;
+    }
+    // 2) buried ore right next to us
+    spots = scanOres([oreKey], 7, false);
+    if (spots.length) {
+      if (!(await mineBlockAt(spots[0], my))) S.bad.add(vkey(spots[0]));
+      continue;
+    }
+    // 3) surface-only ore (emerald): wander
+    if (info.y === null) {
+      if (++searches > 12) return false;
+      await explore(my, 48);
+      continue;
+    }
+    // 4) go down to the right depth
+    if (bot.entity.position.y > info.y + 3) {
+      if (!announced) { announced = true; say(`Digging down to Y=${info.y} for ${oreKey}.`); }
+      if (!(await descendTo(info.y, my))) {
+        if (++searches > 6) return false;
+        await explore(my, 15);
+      }
+      continue;
+    }
+    // 5) branch-mine at depth
+    if (++lane.total > 500) return false;
+    if (lane.shifting > 0) {
+      const r = await tunnelStep(lane.side, my);
+      if (r === 'ok') {
+        if (--lane.shifting === 0) { lane.dir = (lane.dir + 2) % 4; lane.run = 0; }
+        continue;
+      }
+    } else {
+      const r = await tunnelStep(lane.dir, my);
+      if (r === 'ok') { if (++lane.run >= 28) lane.shifting = 3; continue; }
+    }
+    if (++lane.fails > 10) return false;
+    lane.dir = (lane.dir + 1) % 4; lane.side = (lane.dir + 1) % 4; lane.shifting = 0; lane.run = 0;
+  }
+  return true;
+}
+
+// ---------------------------------------------------- wood / stone gather ---
+function logHeight(p) { // how many blocks the log sits above the ground
+  let y = p.y;
+  for (let i = 0; i < 10; i++) {
+    const b = bot.blockAt(new Vec3(p.x, y - 1, p.z));
+    if (!b) return 99;
+    if (/_log$/.test(b.name) || b.name === 'air' || /leaves$/.test(b.name)) { y--; continue; }
+    return p.y - y;
+  }
+  return 99;
+}
+async function gatherLogs(goal, my) {
+  let fails = 0;
+  while (countRe(/_log$/) < goal) {
+    await guard(my);
+    const cands = bot.findBlocks({ matching: LOG_IDS, maxDistance: 32, count: 48 })
+      .filter((p) => !S.bad.has(vkey(p)) && logHeight(p) <= 3); // reachable from the ground
+    if (!cands.length) {
+      if (++fails > 8) return false;
+      await explore(my, 30);
+      continue;
+    }
+    if (!(await mineBlockAt(cands[0], my))) S.bad.add(vkey(cands[0]));
+  }
+  return true;
+}
+async function gatherCobble(goal, my) {
+  let fails = 0;
+  const ids = idsOf(['stone', 'deepslate']);
+  while (cobbleTotal() < goal) {
+    await guard(my);
+    const loose = fails >= 3;
+    const cands = bot.findBlocks({ matching: ids, maxDistance: 24, count: 40 })
+      .filter((p) => !S.bad.has(vkey(p)) && !hazardNear(p) && (loose || isExposed(p) || bot.entity.position.distanceTo(p) < 5));
+    if (!cands.length) {
+      if (++fails > 8) return false;
+      await explore(my, 35);
+      continue;
+    }
+    if (!(await mineBlockAt(cands[0], my))) S.bad.add(vkey(cands[0]));
+  }
+  return true;
+}
+async function mineGeneric(name, n, my) {
+  const id = mcData.blocksByName[name] && mcData.blocksByName[name].id;
+  if (id === undefined) return 0;
+  let mined = 0; let fails = 0;
+  while (mined < n && fails < 6) {
+    await guard(my);
+    const ps = bot.findBlocks({ matching: id, maxDistance: 32, count: 16 }).filter((p) => !S.bad.has(vkey(p)) && !hazardNear(p));
+    if (!ps.length) { fails++; await explore(my, 30); continue; }
+    if (await mineBlockAt(ps[0], my)) mined++; else S.bad.add(vkey(ps[0]));
+  }
+  return mined;
+}
+
+// ------------------------------------------------- placing / crafting -------
+async function placeNearby(itemName, my) {
+  const item = invItems().find((i) => i.name === itemName);
+  if (!item) return null;
+  await bot.equip(item, 'hand');
+  const base = bot.entity.position.floored();
+  const offs = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1], [2, 0], [-2, 0], [0, 2], [0, -2]];
+  for (const [dx, dz] of offs) {
+    check(my);
+    const ground = bot.blockAt(base.offset(dx, -1, dz));
+    const a1 = bot.blockAt(base.offset(dx, 0, dz));
+    const a2 = bot.blockAt(base.offset(dx, 1, dz));
+    if (!ground || ground.boundingBox !== 'block' || isLiquid(ground)) continue;
+    if (!a1 || a1.boundingBox !== 'empty' || isLiquid(a1) || !a2 || a2.boundingBox !== 'empty') continue;
+    try { await bot.placeBlock(ground, new Vec3(0, 1, 0)); } catch (e) { /* may still have worked */ }
+    await sleep(100);
+    const placed = bot.blockAt(base.offset(dx, 0, dz));
+    if (placed && placed.name === itemName) return placed;
+  }
+  return null;
+}
+async function craftOnce(name, my, allowTable = true) {
+  check(my);
+  const item = mcData.itemsByName[name];
+  if (!item) return false;
+  let table = null;
+  let recipes = bot.recipesFor(item.id, null, 1, null); // 2x2 recipes only
+  if (!recipes.length) {
+    if (!allowTable) return false;
+    table = await ensureTable(my); // walks right next to the table
+    if (!table) return false;
+    recipes = bot.recipesFor(item.id, null, 1, table);
+    if (!recipes.length) return false;
+  }
+  try { await bot.craft(recipes[0], 1, table); await sleep(80); return true; } catch (e) {
+    log('[craft]', name, e.message); return false;
+  }
+}
+async function ensureTable(my) {
+  let tb = bot.findBlock({ matching: mcData.blocksByName.crafting_table.id, maxDistance: 20 });
+  if (!tb) {
+    if (count('crafting_table') === 0) {
+      if (planksTotal() < 4 && !(await makePlanks(4, my))) return null;
+      if (!(await craftOnce('crafting_table', my, false))) return null;
+    }
+    tb = await placeNearby('crafting_table', my);
+    if (!tb) return null;
+    S.placedTable = tb.position.clone();
+  }
+  const ok = await goTo(new GoalGetToBlock(tb.position.x, tb.position.y, tb.position.z), my, 15000);
+  const d = bot.entity.position.offset(0, 1.62, 0).distanceTo(tb.position.offset(0.5, 0.5, 0.5));
+  if (!ok && d > 4) return null;
+  return tb;
+}
+async function recallTable(my) { // pick the table back up when working underground
+  const pos = S.placedTable; S.placedTable = null;
+  if (!pos || bot.entity.position.y > 50) return;
+  const b = bot.blockAt(pos);
+  if (!b || b.name !== 'crafting_table') return;
+  await mineBlockAt(b.position, my);
+  await lootNearby(my, 6, 3);
+}
+async function makePlanks(target, my) {
+  for (let g = 0; planksTotal() < target && g < 40; g++) {
+    check(my);
+    const logs = invItems().filter((i) => /^[a-z_]+_log$/.test(i.name) && !i.name.startsWith('stripped_'));
+    if (!logs.length) return false;
+    logs.sort((a, b) => b.count - a.count);
+    if (!(await craftOnce(logs[0].name.replace(/_log$/, '_planks'), my))) return false;
+  }
+  return planksTotal() >= target;
+}
+async function ensureSticks(n, my) {
+  for (let g = 0; count('stick') < n && g < 6; g++) {
+    if (planksTotal() < 2 && !(await makePlanks(2, my))) return false;
+    if (!(await craftOnce('stick', my))) return false;
+  }
+  return count('stick') >= n;
+}
+async function craftTool(name, my) {
+  const m = name.match(TOOL_RE);
+  if (!m) return false;
+  const tier = m[1]; const type = m[2]; const n = TOOL_COST[type];
+  if (tier === 'stone' && cobbleTotal() < n) return false;
+  if (tier === 'iron' && count('iron_ingot') < n) return false;
+  if (tier === 'diamond' && count('diamond') < n) return false;
+  if (!(await ensureTable(my))) return false;          // table first (it eats 4 planks)
+  if (!(await ensureSticks(TOOL_STICKS[type], my))) return false;
+  if (tier === 'wooden' && !(await makePlanks(n, my))) return false;
+  return craftOnce(name, my);
+}
+async function ensureFurnace(my) {
+  let fb = bot.findBlock({ matching: mcData.blocksByName.furnace.id, maxDistance: 20 });
+  if (fb) return fb;
+  if (count('furnace') === 0) {
+    if (cobbleTotal() < 8 && !(await gatherCobble(8, my))) return null;
+    if (!(await craftOnce('furnace', my))) return null;
+  }
+  fb = await placeNearby('furnace', my);
+  return fb;
+}
+
+// ------------------------------------------------------------- smelting ----
+const SMELTABLE = /^(raw_iron|raw_gold|raw_copper|beef|porkchop|chicken|mutton|rabbit|cod|salmon|potato|kelp|sand|cobblestone|clay_ball)$/;
+function pickFuel(n) {
+  const opts = [];
+  for (const nm of ['coal', 'charcoal']) if (count(nm)) opts.push({ name: nm, per: 8, have: count(nm) });
+  for (const it of invItems()) {
+    if (/_log$/.test(it.name) || /_planks$/.test(it.name)) opts.push({ name: it.name, per: 1.5, have: it.count });
+  }
+  let best = null;
+  for (const o of opts) {
+    const cap = Math.floor(o.have * o.per);
+    if (cap >= n) return { name: o.name, use: Math.ceil(n / o.per), capacity: cap };
+    if (!best || cap > best.capacity) best = { name: o.name, use: o.have, capacity: cap };
+  }
+  return best && best.capacity >= 1 ? best : null;
+}
+async function withFurnace(fb, my, fn) {
+  const ok = await goTo(new GoalGetToBlock(fb.position.x, fb.position.y, fb.position.z), my, 15000);
+  const block = bot.blockAt(fb.position);
+  if (!block || block.name !== 'furnace') throw new Error('furnace is gone');
+  if (!ok && bot.entity.position.distanceTo(fb.position) > 5) throw new Error('cannot reach furnace');
+  const f = await bot.openFurnace(block);
+  try { await sleep(200); return await fn(f); } finally { try { f.close(); } catch (e) { /* ignore */ } }
+}
+async function smelt(itemName, qty, my) {
+  if (!SMELTABLE.test(itemName)) { say(`I can't smelt ${itemName}.`); return 0; }
+  let n = Math.min(qty, count(itemName));
+  if (n <= 0) { say(`I don't have any ${itemName}.`); return 0; }
+  let fuel = pickFuel(n);
+  if (!fuel) {
+    await gatherLogs(countRe(/_log$/) + Math.ceil(n / 1.5) + 1, my);
+    fuel = pickFuel(n);
+  }
+  if (!fuel) { say('I have no fuel for the furnace.'); return 0; }
+  n = Math.min(n, fuel.capacity);
+  const fb = await ensureFurnace(my);
+  if (!fb) { say("I couldn't set up a furnace."); return 0; }
+  const inId = mcData.itemsByName[itemName].id;
+  const fuelId = mcData.itemsByName[fuel.name].id;
+  await withFurnace(fb, my, async (f) => { await f.putFuel(fuelId, null, fuel.use); await f.putInput(inId, null, n); });
+  let got = 0; const t0 = Date.now(); const limit = n * 10500 + 15000;
+  while (got < n && Date.now() - t0 < limit) {
+    await sleepGuard(3000, my);
+    await withFurnace(fb, my, async (f) => {
+      if (f.outputItem()) { const it = await f.takeOutput(); got += it ? it.count : 0; }
+    });
+  }
+  await withFurnace(fb, my, async (f) => {
+    try { await f.takeInput(); } catch (e) { /* empty */ }
+    try { await f.takeFuel(); } catch (e) { /* empty */ }
+  });
+  return got;
+}
+
+// --------------------------------------------------- autonomous progression --
+async function prepExpedition(my) { // wood for a table/sticks/fuel before diving
+  const needLogs = 3 + Math.ceil(Math.max(0, 8 - planksTotal()) / 4);
+  if (countRe(/_log$/) < needLogs) await gatherLogs(needLogs, my);
+  if (planksTotal() < 8) await makePlanks(8, my);
+}
+async function stageWooden(my) {
+  const woodEq = () => countRe(/_log$/) * 4 + planksTotal();
+  if (woodEq() < 16) {
+    const goal = countRe(/_log$/) + Math.ceil((16 - woodEq()) / 4);
+    if (!(await gatherLogs(goal, my))) return false;
+  }
+  for (const n of ['wooden_pickaxe', 'wooden_sword', 'wooden_axe']) {
+    if (toolTier(n.split('_')[1]) < 0 && !(await craftTool(n, my))) return false;
+  }
+  return true;
+}
+async function stageStone(my) {
+  if (cobbleTotal() < 24 && !(await gatherCobble(24, my))) return false;
+  for (const type of ['pickaxe', 'sword', 'axe']) {
+    if (toolTier(type) < 1 && !(await craftTool(`stone_${type}`, my))) return false;
+  }
+  return true;
+}
+async function stageIron(my) {
+  const missing = [];
+  if (toolTier('pickaxe') < 2) missing.push('iron_pickaxe');
+  if (toolTier('sword') < 2) missing.push('iron_sword');
+  const need = missing.reduce((a, nm) => a + TOOL_COST[nm.split('_')[1]], 0);
+  const have = count('iron_ingot') + count('raw_iron');
+  if (have < need) {
+    await prepExpedition(my);
+    if (!(await getOre('iron', count('raw_iron') + (need - have), my))) return false;
+  }
+  if (count('raw_iron') > 0) await smelt('raw_iron', count('raw_iron'), my);
+  for (const nm of missing) if (!(await craftTool(nm, my))) return false;
+  await recallTable(my);
+  return true;
+}
+async function stageArmor(my) {
+  const pieces = ['chestplate', 'leggings', 'helmet', 'boots'].filter((p) => bestArmorRank(p) < 4);
+  const need = pieces.reduce((a, p) => a + ARMOR_COST[p], 0);
+  const have = count('iron_ingot') + count('raw_iron');
+  if (have < need) {
+    await prepExpedition(my);
+    if (!(await getOre('iron', count('raw_iron') + (need - have), my))) return false;
+  }
+  if (count('raw_iron') > 0) await smelt('raw_iron', count('raw_iron'), my);
+  for (const p of pieces) if (!(await craftOnce(`iron_${p}`, my))) return false;
+  await equipArmor();
+  await recallTable(my);
+  return true;
+}
+async function stageDiamond(my) {
+  const missing = [];
+  if (toolTier('pickaxe') < 3) missing.push('diamond_pickaxe');
+  if (toolTier('sword') < 3) missing.push('diamond_sword');
+  const need = missing.reduce((a, nm) => a + TOOL_COST[nm.split('_')[1]], 0);
+  if (count('diamond') < need) {
+    await prepExpedition(my);
+    if (!(await getOre('diamond', need, my))) return false;
+  }
+  for (const nm of missing) if (!(await craftTool(nm, my))) return false;
+  await recallTable(my);
+  return true;
+}
+const STAGES = [
+  { name: 'wooden tools', done: () => toolTier('pickaxe') >= 0 && toolTier('sword') >= 0 && toolTier('axe') >= 0, run: stageWooden },
+  { name: 'stone tools', done: () => toolTier('pickaxe') >= 1 && toolTier('sword') >= 1 && toolTier('axe') >= 1, run: stageStone },
+  { name: 'iron tools', done: () => toolTier('pickaxe') >= 2 && toolTier('sword') >= 2, run: stageIron },
+  { name: 'iron armor', done: () => armorComplete(4), run: stageArmor },
+  { name: 'diamond tools', done: () => toolTier('pickaxe') >= 3 && toolTier('sword') >= 3, run: stageDiamond },
+];
+async function autoStep(my) {
+  S.runningAuto = true;
+  try {
+    if (foodItems().length === 0 && bot.food <= 13) await huntFood(my);
+    for (const st of STAGES) {
+      if (st.done() || (S.skipUntil[st.name] || 0) > Date.now()) continue;
+      if (S.lastStage !== st.name) { S.lastStage = st.name; say(`Working on: ${st.name}`); }
+      let ok = false;
+      try { ok = (await st.run(my)) && st.done(); } catch (e) {
+        if (e instanceof Cancel) throw e;
+        log('[stage error]', st.name, e.message);
+      }
+      if (ok) { S.stageFails[st.name] = 0; return; }
+      const f = (S.stageFails[st.name] = (S.stageFails[st.name] || 0) + 1);
+      log(`[auto] ${st.name} failed (${f})`);
+      if (f >= 4) { S.skipUntil[st.name] = Date.now() + 600000; S.stageFails[st.name] = 0; say(`Skipping ${st.name} for now.`); }
+      await explore(my, 30);
+      return;
+    }
+    if (S.lastStage !== 'idle') { S.lastStage = 'idle'; say('Survival checklist complete! Tell me what to do next.'); }
+    await sleepGuard(2000, my);
+  } finally { S.runningAuto = false; }
+}
+
+// ------------------------------------------------------------- commands -----
+const ALLOWED = new Set(['follow', 'come', 'stop', 'mine', 'craft', 'smelt', 'ores', 'fight', 'pickup', 'tp', 'drop', 'inv', 'auto_on', 'auto_off']);
+const norm = (s) => String(s || '').toLowerCase().trim().replace(/^minecraft:/, '').replace(/\s+/g, '_');
+
+async function cmdMine(a, my) {
+  let t = norm(a.target || 'log');
+  const n = a.count || 5;
+  if (/^(wood|logs?|trees?)$/.test(t) || /_log$/.test(t)) {
+    const ok = await gatherLogs(countRe(/_log$/) + n, my);
+    return say(ok ? `Got the wood (${countRe(/_log$/)} logs).` : "Couldn't find enough trees.");
+  }
+  if (/^(stone|cobble|cobblestone)$/.test(t)) {
+    const ok = await gatherCobble(cobbleTotal() + n, my);
+    return say(ok ? `Got cobblestone (${cobbleTotal()}).` : "Couldn't find enough stone.");
+  }
+  t = t.replace(/^deepslate_/, '').replace(/^raw_/, '').replace(/_ore$/, '').replace(/s$/, '');
+  if (t === 'lapi') t = 'lapis';
+  if (ORES[t]) {
+    if (toolTier('pickaxe') < ORES[t].tier) return say(`I need a ${TIERS[ORES[t].tier]} pickaxe (or better) for ${t}. Try auto_on.`);
+    const ok = await getOre(t, count(ORES[t].drop) + n, my);
+    return say(ok ? `Mined ${t}. I have ${count(ORES[t].drop)} ${ORES[t].drop}.` : `Couldn't find enough ${t}.`);
+  }
+  const name = norm(a.target);
+  if (mcData.blocksByName[name]) {
+    const got = await mineGeneric(name, n, my);
+    return say(`Mined ${got} ${name}.`);
+  }
+  return say(`I don't know how to mine "${a.target}".`);
+}
+async function craftSmart(name, n, my) {
+  name = norm(name);
+  if (name === 'planks') return makePlanks(planksTotal() + n, my);
+  if (name === 'sticks' || name === 'stick') return ensureSticks(count('stick') + n, my);
+  if (TOOL_RE.test(name)) { for (let i = 0; i < n; i++) if (!(await craftTool(name, my))) return false; return true; }
+  if (!mcData.itemsByName[name]) return false;
+  if (name === 'crafting_table' && !(await makePlanks(4 * n, my))) return false;
+  if (name === 'chest' && !(await makePlanks(8 * n, my))) return false;
+  if (name === 'furnace' && cobbleTotal() < 8 * n && !(await gatherCobble(8 * n, my))) return false;
+  const goal = count(name) + n;
+  for (let g = 0; count(name) < goal && g < 64; g++) if (!(await craftOnce(name, my))) break;
+  return count(name) >= goal;
+}
+async function cmdOres(a, my) {
+  const parts = []; const all = [];
+  for (const k of ['coal', 'iron', 'emerald', 'diamond']) {
+    const ps = scanOres([k], 40, true, false);
+    if (ps.length) parts.push(`${ps.length} ${k}`);
+    for (const p of ps) { const b = bot.blockAt(p); if (b && canHarvestAny(b)) all.push(p); }
+  }
+  say(parts.length ? `Exposed ore nearby: ${parts.join(', ')}.` : 'No exposed ore in range.');
+  all.sort((p, q) => bot.entity.position.distanceTo(p) - bot.entity.position.distanceTo(q));
+  let mined = 0; const limit = a.count || 8;
+  for (const p of all) {
+    if (mined >= limit) break;
+    await guard(my);
+    if (await mineBlockAt(p, my)) mined++; else S.bad.add(vkey(p));
+  }
+  if (mined) say(`Mined ${mined} ore blocks.`);
+}
+async function cmdFight(a, my) {
+  const t = norm(a.target);
+  if (t && !/^(all|any|hostile|hostiles|mobs?|monsters?)$/.test(t)) {
+    if (t === 'player' || bot.players[a.target]) return say("I don't fight players.");
+    const tgt = nearestEntityNamed(t, 40);
+    if (!tgt) return say(`No ${t} nearby.`);
+    await withSafeMoves(() => engage(tgt, my, 20000));
+    return lootNearby(my, 10, 6);
+  }
+  if (!nearestThreat()) return say('No hostile mobs around.');
+  await fightMobs(my, 45000);
+  return lootNearby(my, 10, 6);
+}
+async function stepAway(my) {
+  const p = bot.entity.position; const a = Math.random() * Math.PI * 2;
+  await goTo(new GoalNear(p.x + Math.cos(a) * 5, p.y, p.z + Math.sin(a) * 5, 1), my, 8000);
+}
+async function cmdDrop(a, my) {
+  const t = norm(a.target);
+  if (!t) return say('Drop what?');
+  const items = (t === 'all' || t === 'everything') ? invItems() : invItems().filter((i) => i.name === t || i.name.includes(t));
+  if (!items.length) return say(`I don't have ${t}.`);
+  S.noLootUntil = Date.now() + 15000;
+  let left = a.count || Infinity;
+  for (const it of items) {
+    if (left <= 0) break;
+    const n = Math.min(left, it.count);
+    try { await bot.toss(it.type, null, n); } catch (e) { log('[toss]', e.message); }
+    left -= n;
+    await sleep(250);
+  }
+  await stepAway(my);
+}
+async function cmdCome(my) {
+  const ent = bot.players[CONFIG.owner] && bot.players[CONFIG.owner].entity;
+  if (!ent) return say("I can't see you. Give me coordinates or use tp.");
+  const ok = await goTo(new GoalNear(ent.position.x, ent.position.y, ent.position.z, 2), my, 30000);
+  if (!ok) say("I couldn't reach you.");
+}
+function cmdTp(a) {
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : null);
+  const x = num(a.x); const y = num(a.y); const z = num(a.z);
+  S.trail = [];
+  if (x !== null && y !== null && z !== null) return bot.chat(`/tp ${bot.username} ${x} ${y} ${z}`);
+  const who = a.player || CONFIG.owner;
+  if (/^\w{1,16}$/.test(who)) return bot.chat(`/tp ${bot.username} ${who}`);
+  return undefined;
+}
+async function runAction(a) {
+  const my = S.epoch;
+  S.current = a.action;
+  try {
+    switch (a.action) {
+      case 'follow': S.follow = CONFIG.owner; break;
+      case 'come': await cmdCome(my); break;
+      case 'mine': await cmdMine(a, my); break;
+      case 'craft': {
+        const ok = await craftSmart(a.target, a.count || 1, my);
+        say(ok ? `Crafted ${a.target}.` : `I couldn't craft ${a.target} (missing materials?).`);
+        break;
+      }
+      case 'smelt': {
+        const got = await smelt(norm(a.target || 'raw_iron'), a.count || 64, my);
+        if (got) say(`Smelted ${got} ${a.target || 'raw_iron'}.`);
+        break;
+      }
+      case 'ores': await cmdOres(a, my); break;
+      case 'fight': await cmdFight(a, my); break;
+      case 'pickup': S.noLootUntil = 0; await lootNearby(my, 24, 20); break;
+      case 'tp': cmdTp(a); await sleep(800); break;
+      case 'drop': await cmdDrop(a, my); break;
+      default: break;
+    }
+  } catch (e) {
+    if (e instanceof Cancel) throw e;
+    log('[action error]', a.action, e.message);
+    say(`Something went wrong with ${a.action}.`);
+  } finally { S.current = 'idle'; }
+}
+
+// ------------------------------------------------------------ Groq brain ----
+const SYSTEM_PROMPT = `You are ${CONFIG.username}, a friendly Minecraft survival player (a Mineflayer bot) on a Paper 1.21.4 server, chatting with your friend ${CONFIG.owner}.
+Reply with ONLY one JSON object, no markdown:
+{"say":"short natural reply, max 150 chars","actions":[ ... ]}
+Allowed actions (use an empty list for plain conversation):
+{"action":"follow"} follow the owner
+{"action":"come"} walk to the owner once
+{"action":"stop"} stop everything (also turns auto off)
+{"action":"mine","target":"log|cobblestone|coal|iron|diamond|emerald|gold|copper|lapis|redstone|<block_name>","count":N}
+{"action":"craft","target":"item_name","count":N}
+{"action":"smelt","target":"raw_iron","count":N}
+{"action":"ores"} scan for exposed ore and mine it
+{"action":"fight","target":"optional mob or animal name like cow/pig/zombie"}
+{"action":"pickup"} collect dropped items nearby
+{"action":"tp","player":"name"} or {"action":"tp","x":0,"y":64,"z":0} teleport yourself
+{"action":"drop","target":"item_name or all","count":N}
+{"action":"inv"} tell the inventory
+{"action":"auto_on"} / {"action":"auto_off"} autonomous survival mode
+Never invent other actions. Item/block names use Minecraft ids with underscores. You get a STATE line with health, food, position and inventory.`;
+
+function describeState() {
+  const p = bot.entity.position;
+  const inv = Object.entries(inventorySummary()).slice(0, 25);
+  return {
+    health: Math.round(bot.health), food: bot.food,
+    pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)],
+    holding: bot.heldItem ? bot.heldItem.name : null,
+    inventory: Object.fromEntries(inv),
+    hostileNearby: !!nearestThreat(), auto: S.auto, following: !!S.follow, task: S.current, stage: S.lastStage,
+  };
+}
+function extractJson(t) {
+  if (!t) return null;
+  const s = t.indexOf('{'); const e = t.lastIndexOf('}');
+  if (s < 0 || e <= s) return null;
+  try { return JSON.parse(t.slice(s, e + 1)); } catch (err) { return null; }
+}
+async function askGroq(text) {
+  const apiKey = loadKey();
+  if (!apiKey) { log('[groq] no API key found'); return null; }
+  const messages = [
+    { role: 'system', content: SYSTEM_PROMPT },
+    ...S.history.slice(-6),
+    { role: 'user', content: `STATE: ${JSON.stringify(describeState())}\n${CONFIG.owner}: ${text}` },
+  ];
+  const bodies = [
+    { model: CONFIG.model, messages, temperature: 0.3, max_completion_tokens: 1024, reasoning_effort: 'low', response_format: { type: 'json_object' } },
+    { model: CONFIG.model, messages, temperature: 0.3, max_tokens: 800 }, // plain fallback
+  ];
+  for (const body of bodies) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 25000);
+    try {
+      const res = await fetch(CONFIG.groqUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify(body), signal: ctl.signal,
+      });
+      if (res.status === 429) return { say: "I'm being rate limited, give me a moment.", actions: [] };
+      if (!res.ok) { log('[groq] http', res.status, (await res.text()).slice(0, 200)); continue; }
+      const data = await res.json();
+      const parsed = extractJson(data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content);
+      if (parsed) return parsed;
+    } catch (e) { log('[groq] error', e.message); } finally { clearTimeout(timer); }
+  }
+  return null;
+}
+function sanitize(list) {
+  const out = [];
+  if (!Array.isArray(list)) return out;
+  for (const a of list.slice(0, 6)) {
+    if (!a || typeof a !== 'object') continue;
+    const act = String(a.action || '').toLowerCase();
+    if (!ALLOWED.has(act)) continue;
+    out.push({
+      action: act,
+      target: a.target != null ? String(a.target).slice(0, 40) : undefined,
+      count: a.count != null ? clamp(a.count, 1, 2304, undefined) : undefined,
+      x: a.x, y: a.y, z: a.z,
+      player: typeof a.player === 'string' && /^\w{1,16}$/.test(a.player) ? a.player : undefined,
+    });
+  }
+  return out;
+}
+function applyActions(actions, speech) {
+  if (speech) say(speech);
+  if (actions.some((a) => a.action === 'stop')) {
+    S.auto = false; S.follow = null; S.queue = []; cancelCurrent();
+    return;
+  }
+  const queued = [];
+  for (const a of actions) {
+    if (a.action === 'auto_on') S.auto = true;
+    else if (a.action === 'auto_off') { S.auto = false; if (S.runningAuto) cancelCurrent(); }
+    else if (a.action === 'inv') say(inventoryLine());
+    else queued.push(a);
+  }
+  if (queued.length) { cancelCurrent(); S.follow = null; S.queue = queued; }
+}
+async function processLLM() {
+  if (S.llmBusy) return;
+  S.llmBusy = true;
+  try {
+    while (S.llmQueue.length) {
+      const text = S.llmQueue.shift();
+      const r = await askGroq(text);
+      if (!r) { say('My brain is offline right now (Groq error).'); continue; }
+      S.history.push({ role: 'user', content: text.slice(0, 200) });
+      S.history.push({ role: 'assistant', content: JSON.stringify({ say: r.say, actions: r.actions }).slice(0, 300) });
+      if (S.history.length > 12) S.history.splice(0, S.history.length - 12);
+      const acts=sanitize(r.actions);console.log("[acts]",JSON.stringify(acts));applyActions(acts, typeof r.say === 'string' ? r.say : '');
+    }
+  } finally { S.llmBusy = false; }
+}
+function handleChat(user, text) {
+  if (!bot || user === bot.username) return;
+  if (String(user).toLowerCase() !== CONFIG.owner.toLowerCase()) return;
+  const k = `${user}:${text}`;
+  if (k === S.lastChatKey && Date.now() - S.lastChatAt < 1500) return; // 'chat' + 'messagestr' dedupe
+  S.lastChatKey = k; S.lastChatAt = Date.now();
+  log(`[chat] <${user}> ${text}`);
+  if (/^(stop|halt|freeze|cancel|abort)\b/i.test(text.trim())) { applyActions([{ action: 'stop' }], 'Stopping.'); return; }
+  S.llmQueue.push(text);
+  while (S.llmQueue.length > 3) S.llmQueue.shift();
+  processLLM();
+}
+
+// ------------------------------------------------------------ main loop -----
+async function followTick(my) {
+  const p = bot.players[S.follow];
+  const ent = p && p.entity;
+  if (!ent) { await sleep(1000); return; }
+  if (!bot.pathfinder.goal) bot.pathfinder.setGoal(new GoalFollow(ent, 3), true);
+  await sleep(400);
+  check(my);
+}
+async function recoverDeath(r, my) {
+  const recent = S.deaths.filter((t) => Date.now() - t < 600000).length;
+  if (Date.now() > r.until || recent >= 3 || bot.entity.position.distanceTo(r.pos) > 250) return;
+  say('Going back for my stuff.');
+  await goTo(new GoalNear(r.pos.x, r.pos.y, r.pos.z, 3), my, 60000);
+  S.noLootUntil = 0;
+  await lootNearby(my, 16, 30);
+}
+async function brain(run) {
+  while (run === runId) {
+    await sleep(200);
+    if (!bot || !bot.entity || S.dead || S.offline) continue;
+    const my = S.epoch;
+    try {
+      if (await instincts(my)) continue;
+      if (S.recover) { const r = S.recover; S.recover = null; await recoverDeath(r, my); continue; }
+      if (S.queue.length) { await runAction(S.queue.shift()); continue; }
+      if (S.follow) { await followTick(my); continue; }
+      if (S.auto) { await autoStep(my); continue; }
+    } catch (e) {
+      if (e instanceof Cancel) continue;
+      log('[brain]', e.stack || e.message);
+      await sleep(1000);
+    }
+  }
+}
+
+// ------------------------------------------------------------ lifecycle -----
+function onDeath() {
+  const pos = bot.entity && bot.entity.position ? bot.entity.position.clone() : null;
+  S.dead = true; S.epoch++; S.queue = []; S.follow = null; S.trail = [];
+  S.bad.clear(); S.ignore.clear(); S.inInstinct = false; S.placedTable = null; S.runningAuto = false;
+  S.deaths.push(Date.now());
+  if (pos) S.recover = { pos, until: Date.now() + 200000 };
+  try { bot.pathfinder.stop(); bot.clearControlStates(); } catch (e) { /* ignore */ }
+  log('[death] respawning...');
+}
+function launch() {
+  const run = ++runId;
+  resetState();
+  log(`[launch] connecting to ${CONFIG.host}:${CONFIG.port} as ${CONFIG.username}`);
+  bot = mineflayer.createBot({
+    host: CONFIG.host, port: CONFIG.port, username: CONFIG.username,
+    version: CONFIG.version, auth: 'offline', checkTimeoutInterval: 90000,
+  });
+  bot.loadPlugin(pathfinder);
+  let first = true;
+  bot.on('spawn', () => {
+    if (run !== runId) return;
+    mcData = bot.registry || require('minecraft-data')(bot.version);
+    LOG_IDS = mcData.blocksArray.filter((b) => /_log$/.test(b.name) && !b.name.startsWith('stripped_')).map((b) => b.id);
+    setupMovements();
+    const wasDead = S.dead;
+    S.dead = false;
+    if (first) {
+      first = false;
+      log('[spawn] ready');
+      if (CONFIG.autoStart) S.auto = true;
+      say('GroqAI online! Say stop / follow me / auto on, or just talk to me.');
+      brain(run);
+    } else if (wasDead) {
+      say('Back from the dead.');
+    }
+  });
+  bot.on('death', onDeath);
+  bot.on('chat', (u, m) => handleChat(u, m));
+  bot.on('messagestr', (msg) => { const m = /^<([^>]+)>\s+(.+)$/.exec(msg); if (m) handleChat(m[1], m[2]); });
+  bot.on('kicked', (r) => log('[kicked]', typeof r === 'string' ? r : JSON.stringify(r)));
+  bot.on('error', (e) => log('[error]', e.message));
+  bot.on('end', (reason) => {
+    log('[end]', reason);
+    if (run !== runId) return;
+    S.offline = true; S.epoch++;
+    setTimeout(launch, CONFIG.reconnectDelay);
+  });
+}
+
+process.on('unhandledRejection', (e) => log('[unhandledRejection]', e && e.message ? e.message : e));
+process.on('uncaughtException', (e) => log('[uncaughtException]', e && e.stack ? e.stack : e));
+launch();

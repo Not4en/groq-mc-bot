@@ -1,0 +1,11 @@
+{
+  "name": "groq-minecraft-bot",
+  "version": "1.0.0",
+  "description": "Autonomous Minecraft 1.21.4 AI teammate powered by Groq",
+  "main": "groq_bot.cjs",
+  "dependencies": {
+    "mineflayer": "^4.23.0",
+    "mineflayer-pathfinder": "^2.4.5",
+    "vec3": "^0.1.10"
+  }
+}
