@@ -46,6 +46,7 @@ let moves = null;      // normal movements (can dig)
 let safeMoves = null;  // fighting movements (never digs -> no tunnelling to cave mobs)
 let runId = 0;
 let LOG_IDS = [];
+let BED_IDS = [];
 
 const S = {};
 function resetState() {
@@ -54,6 +55,8 @@ function resetState() {
     dead: false, offline: false, trail: [], mineDir: null,
     bad: new Set(), ignore: new Map(), inInstinct: false,
     lastArmor: 0, nextEat: 0, noLootUntil: 0, recover: null, deaths: [],
+    lastMoveAt: Date.now(), lastPos: null, busyStill: false, nextSleepTry: 0, nextHunt: 0,
+    lastFlee: 0, torchSteps: 0, nextTorch: 0, swimJump: false,
     stageFails: {}, skipUntil: {}, lastStage: '', runningAuto: false,
     llmQueue: [], llmBusy: false, history: [], placedTable: null,
     lastChatKey: '', lastChatAt: 0,
@@ -99,7 +102,17 @@ function cancelCurrent() {
   try { bot.clearControlStates(); } catch (e) { /* ignore */ }
 }
 function check(my) { if (my !== S.epoch) throw new Cancel(); }
-async function guard(my) { check(my); await instincts(my); check(my); }
+async function guard(my) { check(my); await watchdog(my); await instincts(my); check(my); }
+// If the bot has not moved for 45 s while a task is running, wiggle and wander a little.
+async function watchdog(my) {
+  const p = bot.entity.position;
+  if (!S.lastPos || p.distanceTo(S.lastPos) > 1.5) { S.lastPos = p.clone(); S.lastMoveAt = Date.now(); return; }
+  if (S.busyStill || Date.now() - S.lastMoveAt < 45000) return;
+  log('[watchdog] no movement for 45s, unsticking');
+  S.lastMoveAt = Date.now();
+  await jiggle();
+  await goTo(new GoalXZ(Math.floor(p.x + Math.random() * 12 - 6), Math.floor(p.z + Math.random() * 12 - 6)), my, 8000);
+}
 async function sleepGuard(ms, my) {
   const end = Date.now() + ms;
   while (Date.now() < end) { await sleep(Math.min(500, end - Date.now())); await guard(my); }
@@ -181,18 +194,21 @@ async function equipArmor() {
 const BAD_FOOD = new Set(['rotten_flesh', 'spider_eye', 'poisonous_potato', 'pufferfish', 'golden_apple',
   'enchanted_golden_apple', 'chorus_fruit', 'suspicious_stew', 'ominous_bottle']);
 const foodItems = () => invItems().filter((i) => mcData.foodsByName[i.name] && !BAD_FOOD.has(i.name));
-async function eatIfNeeded() {
-  if (Date.now() < S.nextEat) return false;
-  const hungry = bot.food <= 14 || (bot.health < 14 && bot.food < 20);
-  if (!hungry) return false;
+const foodCount = () => foodItems().reduce((a, i) => a + i.count, 0);
+async function eatOne() {
   const foods = foodItems();
-  if (!foods.length) return false;
+  if (!foods.length || bot.food >= 20) return false;
   const missing = 20 - bot.food;
   foods.sort((a, b) => mcData.foodsByName[b.name].foodPoints - mcData.foodsByName[a.name].foodPoints);
   const pick = foods.find((f) => mcData.foodsByName[f.name].foodPoints <= missing) || foods[foods.length - 1];
   try { await bot.equip(pick, 'hand'); await bot.consume(); return true; } catch (e) {
     S.nextEat = Date.now() + 3000; log('[eat]', e.message); return false;
   }
+}
+async function eatIfNeeded() {
+  if (Date.now() < S.nextEat) return false;
+  const hungry = bot.food <= 14 || (bot.health < 14 && bot.food < 20);
+  return hungry ? eatOne() : false;
 }
 
 // ----------------------------------------------------------- block helpers --
@@ -424,6 +440,7 @@ async function engage(mob, my, maxMs = 12000) {
         await bot.lookAt(e.position.offset(0, (e.height || 1.6) * 0.8, 0), true);
         bot.attack(e);
         lastHit = Date.now();
+        if (mob.name === 'creeper') { bot.setControlState('back', true); await sleep(350); bot.setControlState('back', false); }
       }
       await sleep(80);
     }
@@ -440,7 +457,7 @@ async function fightMobs(my, maxMs = 30000) {
 }
 async function huntFood(my) {
   let tries = 0;
-  while (foodItems().length < 3 && tries++ < 8) {
+  while (foodCount() < 6 && tries++ < 8) {
     await guard(my);
     const target = nearestEntityNamed(ANIMALS, 40);
     if (!target) { await explore(my, 35); continue; }
@@ -448,7 +465,7 @@ async function huntFood(my) {
     await sleep(200);
     await lootNearby(my, 8, 6);
   }
-  return foodItems().length > 0;
+  return foodCount() > 0;
 }
 
 // ------------------------------------------------------------- instincts ----
@@ -458,7 +475,10 @@ async function instincts(my) {
   let acted = false;
   try {
     if (Date.now() - S.lastArmor > 5000) { S.lastArmor = Date.now(); if (await equipArmor()) acted = true; }
+    const swimming = !!bot.entity.isInWater && (bot.oxygenLevel === undefined || bot.oxygenLevel < 15);
+    if (swimming !== S.swimJump) { S.swimJump = swimming; try { bot.setControlState('jump', swimming); } catch (e) { /* ignore */ } }
     if (await eatIfNeeded()) acted = true;
+    if (bot.health <= 6 && nearestThreat() && (await emergency(my))) acted = true;
     if (nearestThreat()) { await fightMobs(my); acted = true; }
     if (Date.now() > S.noLootUntil && nearestDrop(7)) { await lootNearby(my, 7, 5); acted = true; }
   } finally { S.inInstinct = false; }
@@ -506,6 +526,7 @@ async function stairStep(dirIdx, my) { // one step diagonally down
   const ok = await goTo(new GoalBlock(nx.x, nx.y - 1, nx.z), my, 8000);
   if (!ok) return 'stuck';
   S.trail.push(bot.entity.position.clone());
+  await maybeTorch();
   return 'ok';
 }
 async function descendTo(targetY, my) {
@@ -546,6 +567,7 @@ async function tunnelStep(dirIdx, my) { // one block forward, 2 high
   const ok = await goTo(new GoalBlock(nx.x, nx.y, nx.z), my, 8000);
   if (!ok) return 'stuck';
   S.trail.push(bot.entity.position.clone());
+  await maybeTorch();
   return 'ok';
 }
 
@@ -559,6 +581,7 @@ async function getOre(oreKey, goal, my) {
   let searches = 0; let announced = false;
   while (have() < goal) {
     await guard(my);
+    if (count('coal') + count('charcoal') > 0 && count('torch') < 6) await restockTorches(my);
     // 1) exposed vein in range
     let spots = scanOres([oreKey], 24, true);
     if (!spots.length && oreKey !== 'coal' && count('coal') < 8) spots = scanOres(['coal'], 10, true); // free fuel
@@ -804,12 +827,15 @@ async function smelt(itemName, qty, my) {
   const fuelId = mcData.itemsByName[fuel.name].id;
   await withFurnace(fb, my, async (f) => { await f.putFuel(fuelId, null, fuel.use); await f.putInput(inId, null, n); });
   let got = 0; const t0 = Date.now(); const limit = n * 10500 + 15000;
-  while (got < n && Date.now() - t0 < limit) {
-    await sleepGuard(3000, my);
-    await withFurnace(fb, my, async (f) => {
-      if (f.outputItem()) { const it = await f.takeOutput(); got += it ? it.count : 0; }
-    });
-  }
+  S.busyStill = true;
+  try {
+    while (got < n && Date.now() - t0 < limit) {
+      await sleepGuard(3000, my);
+      await withFurnace(fb, my, async (f) => {
+        if (f.outputItem()) { const it = await f.takeOutput(); got += it ? it.count : 0; }
+      });
+    }
+  } finally { S.busyStill = false; }
   await withFurnace(fb, my, async (f) => {
     try { await f.takeInput(); } catch (e) { /* empty */ }
     try { await f.takeFuel(); } catch (e) { /* empty */ }
@@ -817,11 +843,185 @@ async function smelt(itemName, qty, my) {
   return got;
 }
 
+// --------------------------------------------------------- survival extras --
+const PROTECTED = new Set(['villager', 'wandering_trader', 'iron_golem', 'wolf', 'cat', 'ocelot', 'horse', 'donkey',
+  'mule', 'llama', 'parrot', 'axolotl', 'allay', 'armadillo', 'camel', 'fox', 'panda']);
+const RAW_FOOD = ['beef', 'porkchop', 'chicken', 'mutton', 'rabbit', 'cod', 'salmon'];
+const isNight = () => { const t = bot.time && bot.time.timeOfDay; return typeof t === 'number' && t >= 12542 && t < 23460; };
+const hasBed = () => invItems().some((i) => /_bed$/.test(i.name));
+
+function statusLine() {
+  const p = bot.entity.position;
+  return `HP ${Math.round(bot.health)}/20, food ${bot.food}/20, at ${Math.round(p.x)} ${Math.round(p.y)} ${Math.round(p.z)}, `
+    + `doing: ${S.runningAuto ? S.lastStage : S.current}, auto ${S.auto ? 'on' : 'off'}.`;
+}
+
+// --- self protection ---
+async function flee(my, ms) {
+  const me = bot.entity.position;
+  let ax = 0; let az = 0;
+  for (const e of Object.values(bot.entities)) if (isThreat(e)) { ax += me.x - e.position.x; az += me.z - e.position.z; }
+  const len = Math.hypot(ax, az);
+  if (len < 0.1) return false;
+  say('Low health, backing off!');
+  await withSafeMoves(() => goTo(new GoalXZ(Math.floor(me.x + (ax / len) * 25), Math.floor(me.z + (az / len) * 25)), my, ms));
+  return true;
+}
+async function emergency(my) {
+  const gap = invItems().find((i) => i.name === 'golden_apple' || i.name === 'enchanted_golden_apple');
+  if (gap && bot.health <= 8) {
+    try { await bot.equip(gap, 'hand'); await bot.consume(); return true; } catch (e) { /* ignore */ }
+  }
+  if (Date.now() - S.lastFlee < 20000) return false; // already tried: stand and fight
+  S.lastFlee = Date.now();
+  return flee(my, 8000);
+}
+
+// --- torches (underground light) ---
+async function maybeTorch() {
+  if (bot.entity.position.y > 50 || ++S.torchSteps < 9) return;
+  const torch = invItems().find((i) => i.name === 'torch');
+  if (!torch) return;
+  S.torchSteps = 0;
+  try {
+    const floor = bot.blockAt(bot.entity.position.floored().offset(0, -1, 0));
+    if (!floor || floor.boundingBox !== 'block') return;
+    await bot.equip(torch, 'hand');
+    await bot.placeBlock(floor, new Vec3(0, 1, 0));
+  } catch (e) { /* ignore */ }
+}
+async function restockTorches(my) {
+  if (Date.now() < S.nextTorch || count('torch') >= 12 || count('coal') + count('charcoal') < 1) return;
+  S.nextTorch = Date.now() + 30000;
+  if (!(await ensureSticks(1, my))) return;
+  await craftOnce('torch', my, false);
+}
+
+// --- beds & sleeping ---
+async function makeBed(my) {
+  const wools = {};
+  for (const it of invItems()) { const m = it.name.match(/^([a-z_]+)_wool$/); if (m) wools[m[1]] = (wools[m[1]] || 0) + it.count; }
+  const color = Object.keys(wools).find((c) => wools[c] >= 3);
+  if (!color) return false;
+  if (planksTotal() < 3 && !(await makePlanks(3, my))) return false;
+  return craftOnce(`${color}_bed`, my);
+}
+async function placeBed(item, my) {
+  await bot.equip(item, 'hand');
+  const base = bot.entity.position.floored();
+  const solid = (p) => { const b = bot.blockAt(p); return !!b && b.boundingBox === 'block' && !isLiquid(b); };
+  const free = (p) => { const b = bot.blockAt(p); return !!b && b.boundingBox === 'empty' && !isLiquid(b); };
+  const spots = [[1, 0], [-1, 0], [0, 1], [0, -1], [2, 0], [-2, 0], [0, 2], [0, -2], [1, 1], [-1, -1], [1, -1], [-1, 1]];
+  for (const [dx, dz] of spots) {
+    for (const dir of DIRS) {
+      check(my);
+      const a = base.offset(dx, 0, dz);
+      const b = a.plus(dir);
+      if (a.equals(base) || b.equals(base)) continue;
+      if (!solid(a.offset(0, -1, 0)) || !solid(b.offset(0, -1, 0))) continue;
+      if (!free(a) || !free(b) || !free(a.offset(0, 1, 0)) || !free(b.offset(0, 1, 0))) continue;
+      try {
+        await bot.lookAt(b.offset(0.5, 0.5, 0.5), true);
+        await bot.placeBlock(bot.blockAt(a.offset(0, -1, 0)), new Vec3(0, 1, 0));
+      } catch (e) { /* may still have worked */ }
+      await sleep(150);
+      const placed = bot.blockAt(a);
+      if (placed && /_bed$/.test(placed.name)) return placed;
+    }
+  }
+  return null;
+}
+async function doSleep(my, verbose = false) {
+  if (!isNight()) { if (verbose) say("It's not night yet."); return false; }
+  let bed = bot.findBlock({ matching: BED_IDS, maxDistance: 24 });
+  let placedPos = null;
+  if (!bed) {
+    let item = invItems().find((i) => /_bed$/.test(i.name));
+    if (!item && (await makeBed(my))) item = invItems().find((i) => /_bed$/.test(i.name));
+    if (!item) { if (verbose) say("I don't have a bed (3 wool + 3 planks)."); return false; }
+    bed = await placeBed(item, my);
+    if (!bed) { if (verbose) say("I couldn't find room for a bed."); return false; }
+    placedPos = bed.position.clone();
+  }
+  const ok = await goTo(new GoalGetToBlock(bed.position.x, bed.position.y, bed.position.z), my, 15000);
+  if (!ok && bot.entity.position.distanceTo(bed.position) > 4) return false;
+  try { await bot.sleep(bot.blockAt(bed.position)); } catch (e) {
+    log('[sleep]', e.message);
+    if (verbose) say(`I can't sleep: ${e.message}`);
+    return false;
+  }
+  S.busyStill = true;
+  try {
+    const t0 = Date.now();
+    while (bot.isSleeping && Date.now() - t0 < 60000) { await sleep(1000); check(my); }
+  } finally {
+    S.busyStill = false;
+    if (bot.isSleeping) { try { await bot.wake(); } catch (e) { /* ignore */ } }
+  }
+  if (isNight()) S.nextSleepTry = Date.now() + 300000; // other players not asleep, night not skipped
+  if (placedPos) { await mineBlockAt(placedPos, my); await lootNearby(my, 6, 3); } // carry the bed with us
+  return true;
+}
+async function getWool(my) {
+  const best = () => {
+    const w = {};
+    for (const it of invItems()) { const m = it.name.match(/^([a-z_]+)_wool$/); if (m) w[m[1]] = (w[m[1]] || 0) + it.count; }
+    return Math.max(0, ...Object.values(w));
+  };
+  for (let tries = 0; best() < 3 && tries < 10; tries++) {
+    await guard(my);
+    const t = nearestEntityNamed('sheep', 48);
+    if (!t) { await explore(my, 35); continue; }
+    await withSafeMoves(() => engage(t, my, 15000));
+    await sleep(200);
+    await lootNearby(my, 8, 6);
+  }
+  return best() >= 3;
+}
+async function stageBed(my) {
+  if (hasBed()) return true;
+  if (!(await getWool(my))) return false;
+  if (!(await makeBed(my))) return false;
+  return hasBed();
+}
+
+// --- food: hunting, cooking, eating ---
+async function cookRaw(my) {
+  if (RAW_FOOD.reduce((a, n) => a + count(n), 0) < 2) return;
+  const haveFurnace = !!bot.findBlock({ matching: mcData.blocksByName.furnace.id, maxDistance: 20 }) || count('furnace') > 0;
+  if ((!haveFurnace && cobbleTotal() < 8) || !pickFuel(1)) return;
+  for (const n of RAW_FOOD) if (count(n) > 0) await smelt(n, count(n), my);
+}
+async function cmdHunt(a, my) {
+  const t = norm(a.target);
+  if (PROTECTED.has(t)) return say("I won't hunt that.");
+  const names = t && !/^(food|animals?|any|all)$/.test(t) ? new Set([t]) : ANIMALS;
+  const want = a.count || 3;
+  let killed = 0;
+  for (let tries = 0; killed < want && tries < want * 3 + 3; tries++) {
+    await guard(my);
+    const tgt = nearestEntityNamed(names, 48);
+    if (!tgt) { await explore(my, 35); continue; }
+    if (await withSafeMoves(() => engage(tgt, my, 15000))) killed++;
+    await sleep(200);
+    await lootNearby(my, 8, 6);
+  }
+  say(killed ? `Hunted ${killed}.` : 'Found nothing to hunt.');
+  return cookRaw(my);
+}
+async function cmdEat() {
+  if (bot.food >= 20) return say("I'm already full.");
+  if (!foodItems().length) return say("I don't have any food.");
+  for (let i = 0; i < 6 && bot.food < 20; i++) if (!(await eatOne())) break;
+  return undefined;
+}
+
 // --------------------------------------------------- autonomous progression --
 async function prepExpedition(my) { // wood for a table/sticks/fuel before diving
   const needLogs = 3 + Math.ceil(Math.max(0, 8 - planksTotal()) / 4);
   if (countRe(/_log$/) < needLogs) await gatherLogs(needLogs, my);
   if (planksTotal() < 8) await makePlanks(8, my);
+  await restockTorches(my);
 }
 async function stageWooden(my) {
   const woodEq = () => countRe(/_log$/) * 4 + planksTotal();
@@ -886,6 +1086,7 @@ async function stageDiamond(my) {
 const STAGES = [
   { name: 'wooden tools', done: () => toolTier('pickaxe') >= 0 && toolTier('sword') >= 0 && toolTier('axe') >= 0, run: stageWooden },
   { name: 'stone tools', done: () => toolTier('pickaxe') >= 1 && toolTier('sword') >= 1 && toolTier('axe') >= 1, run: stageStone },
+  { name: 'bed', done: hasBed, run: stageBed },
   { name: 'iron tools', done: () => toolTier('pickaxe') >= 2 && toolTier('sword') >= 2, run: stageIron },
   { name: 'iron armor', done: () => armorComplete(4), run: stageArmor },
   { name: 'diamond tools', done: () => toolTier('pickaxe') >= 3 && toolTier('sword') >= 3, run: stageDiamond },
@@ -893,7 +1094,16 @@ const STAGES = [
 async function autoStep(my) {
   S.runningAuto = true;
   try {
-    if (foodItems().length === 0 && bot.food <= 13) await huntFood(my);
+    if (isNight() && hasBed() && Date.now() > S.nextSleepTry) {
+      if (S.lastStage !== 'sleep') { S.lastStage = 'sleep'; say('Night time, going to bed.'); }
+      if (!(await doSleep(my))) S.nextSleepTry = Date.now() + 60000;
+      return;
+    }
+    if (foodCount() < 4 && bot.food <= 16 && Date.now() > S.nextHunt) {
+      await huntFood(my);
+      await cookRaw(my);
+      if (foodCount() < 4) S.nextHunt = Date.now() + 120000;
+    }
     for (const st of STAGES) {
       if (st.done() || (S.skipUntil[st.name] || 0) > Date.now()) continue;
       if (S.lastStage !== st.name) { S.lastStage = st.name; say(`Working on: ${st.name}`); }
@@ -915,7 +1125,7 @@ async function autoStep(my) {
 }
 
 // ------------------------------------------------------------- commands -----
-const ALLOWED = new Set(['follow', 'come', 'stop', 'mine', 'craft', 'smelt', 'ores', 'fight', 'pickup', 'tp', 'drop', 'inv', 'auto_on', 'auto_off']);
+const ALLOWED = new Set(['follow', 'come', 'stop', 'mine', 'craft', 'smelt', 'ores', 'fight', 'pickup', 'tp', 'drop', 'inv', 'status', 'sleep', 'hunt', 'eat', 'auto_on', 'auto_off']);
 const norm = (s) => String(s || '').toLowerCase().trim().replace(/^minecraft:/, '').replace(/\s+/g, '_');
 
 async function cmdMine(a, my) {
@@ -977,6 +1187,7 @@ async function cmdFight(a, my) {
   const t = norm(a.target);
   if (t && !/^(all|any|hostile|hostiles|mobs?|monsters?)$/.test(t)) {
     if (t === 'player' || bot.players[a.target]) return say("I don't fight players.");
+    if (PROTECTED.has(t)) return say("I won't hurt that one.");
     const tgt = nearestEntityNamed(t, 40);
     if (!tgt) return say(`No ${t} nearby.`);
     await withSafeMoves(() => engage(tgt, my, 20000));
@@ -1044,6 +1255,9 @@ async function runAction(a) {
       case 'pickup': S.noLootUntil = 0; await lootNearby(my, 24, 20); break;
       case 'tp': cmdTp(a); await sleep(800); break;
       case 'drop': await cmdDrop(a, my); break;
+      case 'sleep': if (!(await doSleep(my, true))) say("I couldn't sleep right now."); break;
+      case 'hunt': await cmdHunt(a, my); break;
+      case 'eat': await cmdEat(); break;
       default: break;
     }
   } catch (e) {
@@ -1065,11 +1279,15 @@ Allowed actions (use an empty list for plain conversation):
 {"action":"craft","target":"item_name","count":N}
 {"action":"smelt","target":"raw_iron","count":N}
 {"action":"ores"} scan for exposed ore and mine it
-{"action":"fight","target":"optional mob or animal name like cow/pig/zombie"}
+{"action":"fight","target":"optional mob name"}
 {"action":"pickup"} collect dropped items nearby
 {"action":"tp","player":"name"} or {"action":"tp","x":0,"y":64,"z":0} teleport yourself
 {"action":"drop","target":"item_name or all","count":N}
 {"action":"inv"} tell the inventory
+{"action":"status"} report health, food, position
+{"action":"sleep"} sleep in a bed (night only)
+{"action":"hunt","target":"optional animal","count":N} hunt animals and cook the meat
+{"action":"eat"} eat now
 {"action":"auto_on"} / {"action":"auto_off"} autonomous survival mode
 Never invent other actions. Item/block names use Minecraft ids with underscores. You get a STATE line with health, food, position and inventory.`;
 
@@ -1148,6 +1366,7 @@ function applyActions(actions, speech) {
     if (a.action === 'auto_on') S.auto = true;
     else if (a.action === 'auto_off') { S.auto = false; if (S.runningAuto) cancelCurrent(); }
     else if (a.action === 'inv') say(inventoryLine());
+    else if (a.action === 'status') say(statusLine());
     else queued.push(a);
   }
   if (queued.length) { cancelCurrent(); S.follow = null; S.queue = queued; }
@@ -1163,7 +1382,7 @@ async function processLLM() {
       S.history.push({ role: 'user', content: text.slice(0, 200) });
       S.history.push({ role: 'assistant', content: JSON.stringify({ say: r.say, actions: r.actions }).slice(0, 300) });
       if (S.history.length > 12) S.history.splice(0, S.history.length - 12);
-      const acts=sanitize(r.actions);console.log("[acts]",JSON.stringify(acts));applyActions(acts, typeof r.say === 'string' ? r.say : '');
+      applyActions(sanitize(r.actions), typeof r.say === 'string' ? r.say : '');
     }
   } finally { S.llmBusy = false; }
 }
@@ -1202,6 +1421,7 @@ async function brain(run) {
     await sleep(200);
     if (!bot || !bot.entity || S.dead || S.offline) continue;
     const my = S.epoch;
+    S.lastMoveAt = Date.now(); S.lastPos = bot.entity.position.clone(); // watchdog baseline
     try {
       if (await instincts(my)) continue;
       if (S.recover) { const r = S.recover; S.recover = null; await recoverDeath(r, my); continue; }
@@ -1240,6 +1460,7 @@ function launch() {
     if (run !== runId) return;
     mcData = bot.registry || require('minecraft-data')(bot.version);
     LOG_IDS = mcData.blocksArray.filter((b) => /_log$/.test(b.name) && !b.name.startsWith('stripped_')).map((b) => b.id);
+    BED_IDS = mcData.blocksArray.filter((b) => /_bed$/.test(b.name)).map((b) => b.id);
     setupMovements();
     const wasDead = S.dead;
     S.dead = false;
