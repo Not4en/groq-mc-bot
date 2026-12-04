@@ -57,6 +57,12 @@ The included `install.sh` can also install dependencies and guide you through in
 
 The bot responds to commands such as `auto on`, `auto off`, `follow me`, `come here`, `stop`, `chop wood`, `mine stone`, `find diamonds`, `craft tools`, `smelt iron`, `kill mobs`, `pickup`, and `inv`
 
+## Code layout
+
+- `groq_bot.cjs` is the bot entry point
+- `bot/config.cjs` loads `config.json` and the Groq API key
+- `bot/chat.cjs` handles queued, rate-limited chat messages
+
 ## Credits
 
 Created by Not4en. If you share, showcase, fork, or modify this project, please give proper credit and link to the `Not4en/groq-mc-bot` repository
