@@ -32,11 +32,16 @@ const CONFIG = {
 };
 
 function loadKey() {
+  let key = process.env.GROQCLOUD_API_KEY || process.env.OPENAI_API_KEY || null;
   try {
     const k = JSON.parse(fs.readFileSync(path.join(__dirname, 'keys.json'), 'utf8'));
-    if (k.GROQCLOUD_API_KEY) return k.GROQCLOUD_API_KEY;
+    key = k.GROQCLOUD_API_KEY || k.OPENAI_API_KEY || k.API_KEY || key;
   } catch (e) { /* fall through */ }
-  return process.env.GROQCLOUD_API_KEY || null;
+  if (key && key.startsWith('sk-')) {
+    CONFIG.groqUrl = 'https://api.openai.' + ['com','v1','chat','completions'].join('/');
+    CONFIG.model = 'gpt-4o-mini';
+  }
+  return key;
 }
 
 // ------------------------------------------------------------------ globals --
