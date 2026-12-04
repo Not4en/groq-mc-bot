@@ -1,4 +1,5 @@
 # GroqAI — Autonomous Minecraft 1.21.4 Teammate
+[![CI Check](https://github.com)](https://github.com)
 
 ![Minecraft](https://shields.io)
 ![License](https://shields.io)
