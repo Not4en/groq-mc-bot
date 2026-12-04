@@ -9,23 +9,15 @@
 //   * Every long task re-checks `epoch` (cancel token) and runs instincts via guard().
 //   * Low pathfinder thinkTimeout/tickTimeout, every goto has its own timeout.
 // =============================================================================
-const fs = require('fs');
-const path = require('path');
 const mineflayer = require('mineflayer');
 const { pathfinder, Movements, goals } = require('mineflayer-pathfinder');
 const { Vec3 } = require('vec3');
 const { GoalNear, GoalBlock, GoalGetToBlock, GoalFollow, GoalXZ } = goals;
+const { loadConfig, loadKey } = require('./bot/config.cjs');
+const { createChat } = require('./bot/chat.cjs');
 
 // ------------------------------------------------------------------ config --
-const CONFIG = JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8'));
-
-function loadKey() {
-  try {
-    const k = JSON.parse(fs.readFileSync(path.join(__dirname, 'keys.json'), 'utf8'));
-    if (k.GROQCLOUD_API_KEY) return k.GROQCLOUD_API_KEY;
-  } catch (e) { /* fall through */ }
-  return process.env.GROQCLOUD_API_KEY || null;
-}
+const CONFIG = loadConfig(__dirname);
 
 // ------------------------------------------------------------------ globals --
 let bot = null;
@@ -62,26 +54,7 @@ const clamp = (n, lo, hi, d) => {
 class Cancel extends Error { constructor() { super('cancelled'); this.name = 'Cancel'; } }
 
 // -------------------------------------------------------------------- chat --
-const chatQ = [];
-let chatBusy = false;
-function say(msg) {
-  const text = String(msg == null ? '' : msg).replace(/\s+/g, ' ').trim();
-  if (!text) return;
-  log('[say]', text);
-  for (let i = 0; i < text.length; i += 200) chatQ.push(text.slice(i, i + 200).replace(/^\/+/, ''));
-  pumpChat();
-}
-async function pumpChat() {
-  if (chatBusy) return;
-  chatBusy = true;
-  try {
-    while (chatQ.length) {
-      const m = chatQ.shift();
-      try { bot.chat(m); } catch (e) { /* ignore */ }
-      await sleep(900); // stay under Paper's chat-spam limit
-    }
-  } finally { chatBusy = false; }
-}
+const { say } = createChat({ getBot: () => bot, sleep, log });
 
 // ---------------------------------------------------------- cancel / guard --
 function cancelCurrent() {
@@ -1297,7 +1270,7 @@ function extractJson(t) {
   try { return JSON.parse(t.slice(s, e + 1)); } catch (err) { return null; }
 }
 async function askGroq(text) {
-  const apiKey = loadKey();
+  const apiKey = loadKey(__dirname);
   if (!apiKey) { log('[groq] no API key found'); return null; }
   const messages = [
     { role: 'system', content: SYSTEM_PROMPT },
