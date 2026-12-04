@@ -9,7 +9,7 @@ An autonomous Minecraft survival AI teammate built with **Mineflayer** and power
 ## Features
 * **1-Click All-in-One Installer:** Automatically sets up a fresh offline PaperMC 1.21.4 server (unique world seed per user) with **ViaVersion** multi-version support.
 * **Multi-Provider AI Support:** Works with both **Groq API keys (`gsk_...`)** and **OpenAI / Codex API keys (`sk-...`)**.
-* **Autonomous Survival Brain:** Gathers resources, upgrades wooden → stone → iron gear, smelts raw ores, mines down to `Y=-58` for diamonds, equips armor, and eats food automatically.
+* **Autonomous Survival Brain:** Gathers resources, upgrades wooden → stone → iron gear, smelts raw ores, mines down for diamonds and other resources, equips armor, and eats food automatically.
 
 ## Important: API Key Setup
 * This repository **does not** include an API key.
