@@ -36,7 +36,7 @@ function loadKey() {
   try {
     const k = JSON.parse(fs.readFileSync(path.join(__dirname, 'keys.json'), 'utf8'));
     key = k.GROQCLOUD_API_KEY || k.OPENAI_API_KEY || k.API_KEY || key;
-  } catch (e) { /* fall through */ }
+  } catch (e) {}
   if (key && key.startsWith('sk-')) {
     CONFIG.groqUrl = 'https://api.openai.' + ['com','v1','chat','completions'].join('/');
     CONFIG.model = 'gpt-4o-mini';
@@ -62,6 +62,7 @@ function resetState() {
     lastArmor: 0, nextEat: 0, noLootUntil: 0, recover: null, deaths: [],
     lastMoveAt: Date.now(), lastPos: null, busyStill: false, nextSleepTry: 0, nextHunt: 0,
     lastFlee: 0, torchSteps: 0, nextTorch: 0, swimJump: false,
+    notes: [], home: null, stations: {}, nextCook: 0, nextThink: 0, nextStore: 0, nextUpkeep: 0,
     stageFails: {}, skipUntil: {}, lastStage: '', runningAuto: false,
     llmQueue: [], llmBusy: false, history: [], placedTable: null,
     lastChatKey: '', lastChatAt: 0,
@@ -77,6 +78,28 @@ const clamp = (n, lo, hi, d) => {
   return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : d;
 };
 class Cancel extends Error { constructor() { super('cancelled'); this.name = 'Cancel'; } }
+// short reasons for failures: shown in chat when a stage fails and by `status`
+const note = (m) => { log('[note]', m); S.notes.push(String(m)); if (S.notes.length > 8) S.notes.shift(); };
+const lastNote = () => S.notes[S.notes.length - 1] || 'unknown reason';
+
+// home + placed stations survive restarts (stored next to the script)
+const STATE_FILE = path.join(__dirname, 'groq_state.json');
+function saveState() {
+  try {
+    const stations = {};
+    for (const [k, v] of Object.entries(S.stations)) stations[k] = v.map((p) => [p.x, p.y, p.z]);
+    fs.writeFileSync(STATE_FILE, JSON.stringify({ home: S.home, stations }));
+  } catch (e) { /* ignore */ }
+}
+function loadState() {
+  try {
+    const j = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    S.home = j.home || null;
+    S.stations = {};
+    for (const [k, v] of Object.entries(j.stations || {})) S.stations[k] = v.map((a) => new Vec3(a[0], a[1], a[2]));
+    log('[state] loaded', S.home ? 'home at ' + S.home.cx + ' ' + S.home.y0 + ' ' + S.home.cz : 'no home yet');
+  } catch (e) { /* first run */ }
+}
 
 // -------------------------------------------------------------------- chat --
 const chatQ = [];
@@ -198,7 +221,8 @@ async function equipArmor() {
 // food -----------------------------------------------------------------------
 const BAD_FOOD = new Set(['rotten_flesh', 'spider_eye', 'poisonous_potato', 'pufferfish', 'golden_apple',
   'enchanted_golden_apple', 'chorus_fruit', 'suspicious_stew', 'ominous_bottle']);
-const foodItems = () => invItems().filter((i) => mcData.foodsByName[i.name] && !BAD_FOOD.has(i.name));
+const foodItems = () => invItems().filter((i) => mcData.foodsByName[i.name] && !BAD_FOOD.has(i.name)
+  && !(i.name === 'chicken' && bot.food > 6)); // raw chicken only when starving
 const foodCount = () => foodItems().reduce((a, i) => a + i.count, 0);
 async function eatOne() {
   const foods = foodItems();
@@ -279,6 +303,7 @@ function setupMovements() {
   safeMoves.allowSprinting = true;
   safeMoves.allowParkour = true;
   safeMoves.maxDropDown = 4;
+  if ('canOpenDoors' in moves) { moves.canOpenDoors = true; safeMoves.canOpenDoors = true; } // walk through house doors
   bot.pathfinder.setMovements(moves);
   bot.pathfinder.thinkTimeout = CONFIG.thinkTimeout;
   bot.pathfinder.tickTimeout = CONFIG.tickTimeout;
@@ -350,8 +375,11 @@ async function mineBlockAt(pos, my, reach = 4.2) {
 
 // ----------------------------------------------------------- loot instinct --
 function isDrop(e) {
+  if (!e || !e.position) return false;
   // modern mineflayer: name 'item'; older versions: type 'object'
-  return !!e && !!e.position && (e.name === 'item' || e.displayName === 'Item' || (e.type === 'object' && e.objectType === 'Item'));
+  if (e.name === 'item' || e.displayName === 'Item' || (e.type === 'object' && e.objectType === 'Item')) return true;
+  const def = mcData && mcData.entitiesByName && mcData.entitiesByName.item;
+  return !!(def && e.entityType === def.id);
 }
 function nearestDrop(maxDist = 12) {
   let best = null; let bd = 1e9; const now = Date.now();
@@ -692,28 +720,33 @@ async function mineGeneric(name, n, my) {
 // ------------------------------------------------- placing / crafting -------
 async function placeNearby(itemName, my) {
   const item = invItems().find((i) => i.name === itemName);
-  if (!item) return null;
+  if (!item) { note(`no ${itemName} in my inventory to place`); return null; }
   await bot.equip(item, 'hand');
   const base = bot.entity.position.floored();
-  const offs = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1], [2, 0], [-2, 0], [0, 2], [0, -2]];
+  const offs = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1], [2, 0], [-2, 0], [0, 2], [0, -2],
+    [2, 1], [-2, -1], [1, 2], [-1, -2]];
   for (const [dx, dz] of offs) {
     check(my);
-    const ground = bot.blockAt(base.offset(dx, -1, dz));
-    const a1 = bot.blockAt(base.offset(dx, 0, dz));
-    const a2 = bot.blockAt(base.offset(dx, 1, dz));
+    const cell = base.offset(dx, 0, dz);
+    const ground = bot.blockAt(cell.offset(0, -1, 0));
+    const a1 = bot.blockAt(cell);
+    const a2 = bot.blockAt(cell.offset(0, 1, 0));
     if (!ground || ground.boundingBox !== 'block' || isLiquid(ground)) continue;
     if (!a1 || a1.boundingBox !== 'empty' || isLiquid(a1) || !a2 || a2.boundingBox !== 'empty') continue;
     try { await bot.placeBlock(ground, new Vec3(0, 1, 0)); } catch (e) { /* may still have worked */ }
-    await sleep(100);
-    const placed = bot.blockAt(base.offset(dx, 0, dz));
-    if (placed && placed.name === itemName) return placed;
+    for (let i = 0; i < 8; i++) {
+      const placed = bot.blockAt(cell);
+      if (placed && placed.name === itemName) return placed;
+      await sleep(100);
+    }
   }
+  note(`no free flat ground next to me to place ${itemName}`);
   return null;
 }
 async function craftOnce(name, my, allowTable = true) {
   check(my);
   const item = mcData.itemsByName[name];
-  if (!item) return false;
+  if (!item) { note(`unknown item ${name}`); return false; }
   let table = null;
   let recipes = bot.recipesFor(item.id, null, 1, null); // 2x2 recipes only
   if (!recipes.length) {
@@ -721,31 +754,16 @@ async function craftOnce(name, my, allowTable = true) {
     table = await ensureTable(my); // walks right next to the table
     if (!table) return false;
     recipes = bot.recipesFor(item.id, null, 1, table);
-    if (!recipes.length) return false;
+    if (!recipes.length) { note(`missing ingredients for ${name}`); return false; }
   }
   try { await bot.craft(recipes[0], 1, table); await sleep(80); return true; } catch (e) {
-    log('[craft]', name, e.message); return false;
+    note(`craft ${name} failed: ${e.message}`); return false;
   }
 }
-async function ensureTable(my) {
-  let tb = bot.findBlock({ matching: mcData.blocksByName.crafting_table.id, maxDistance: 20 });
-  if (!tb) {
-    if (count('crafting_table') === 0) {
-      if (planksTotal() < 4 && !(await makePlanks(4, my))) return null;
-      if (!(await craftOnce('crafting_table', my, false))) return null;
-    }
-    tb = await placeNearby('crafting_table', my);
-    if (!tb) return null;
-    S.placedTable = tb.position.clone();
-  }
-  const ok = await goTo(new GoalGetToBlock(tb.position.x, tb.position.y, tb.position.z), my, 15000);
-  const d = bot.entity.position.offset(0, 1.62, 0).distanceTo(tb.position.offset(0.5, 0.5, 0.5));
-  if (!ok && d > 4) return null;
-  return tb;
-}
-async function recallTable(my) { // pick the table back up when working underground
+async function ensureTable(my) { return ensureStation('crafting_table', my); }
+async function recallTable(my, force = false) { // pick a temporary table back up
   const pos = S.placedTable; S.placedTable = null;
-  if (!pos || bot.entity.position.y > 50) return;
+  if (!pos || (!force && bot.entity.position.y > 50)) return;
   const b = bot.blockAt(pos);
   if (!b || b.name !== 'crafting_table') return;
   await mineBlockAt(b.position, my);
@@ -780,16 +798,7 @@ async function craftTool(name, my) {
   if (tier === 'wooden' && !(await makePlanks(n, my))) return false;
   return craftOnce(name, my);
 }
-async function ensureFurnace(my) {
-  let fb = bot.findBlock({ matching: mcData.blocksByName.furnace.id, maxDistance: 20 });
-  if (fb) return fb;
-  if (count('furnace') === 0) {
-    if (cobbleTotal() < 8 && !(await gatherCobble(8, my))) return null;
-    if (!(await craftOnce('furnace', my))) return null;
-  }
-  fb = await placeNearby('furnace', my);
-  return fb;
-}
+async function ensureFurnace(my) { return ensureStation('furnace', my); }
 
 // ------------------------------------------------------------- smelting ----
 const SMELTABLE = /^(raw_iron|raw_gold|raw_copper|beef|porkchop|chicken|mutton|rabbit|cod|salmon|potato|kelp|sand|cobblestone|clay_ball)$/;
@@ -848,6 +857,408 @@ async function smelt(itemName, qty, my) {
   return got;
 }
 
+// ------------------------------------------------- stations, home & house --
+const STATIONS = ['crafting_table', 'furnace', 'chest'];
+const BUILD_MATS = ['cobblestone', 'cobbled_deepslate', 'dirt', 'stone', 'andesite', 'diorite', 'granite', 'tuff', 'netherrack', 'blackstone'];
+const JUNK = new Set(['dirt', 'gravel', 'sand', 'andesite', 'diorite', 'granite', 'tuff', 'deepslate', 'netherrack', 'flint',
+  'rotten_flesh', 'spider_eye', 'poisonous_potato', 'wheat_seeds', 'cobbled_deepslate']);
+const haveBed = () => hasBed() || !!(S.home && S.home.bed);
+const canDoors = () => !!moves && 'canOpenDoors' in moves;
+const buildStock = () => BUILD_MATS.reduce((a, n) => a + count(n), 0);
+function pickBuildItem() {
+  let best = null;
+  for (const n of BUILD_MATS) { const c = count(n); if (c > 0 && (!best || c > best.c)) best = { n, c }; }
+  return best ? best.n : null;
+}
+const homeCenter = () => new Vec3(S.home.cx + 0.5, S.home.y0 + 1, S.home.cz + 0.5);
+function homeOk() {
+  if (!S.home) return false;
+  if (!S.home.complete) return true;
+  const b = bot.blockAt(new Vec3(S.home.cx, S.home.y0, S.home.cz));
+  if (b && b.boundingBox !== 'block') { S.home = null; saveState(); return false; } // old world / destroyed
+  return true;
+}
+
+// --- remembered crafting tables / furnaces / chests ---
+function registerStation(name, pos) {
+  const list = (S.stations[name] = S.stations[name] || []);
+  if (!list.some((p) => p.equals(pos))) { list.push(pos.clone()); saveState(); }
+}
+function nearestStation(name, maxDist = 100) {
+  const me = bot.entity.position;
+  S.stations[name] = (S.stations[name] || []).filter((p) => { const b = bot.blockAt(p); return !b || b.name === name; });
+  let best = null; let bd = maxDist;
+  for (const p of S.stations[name]) { const d = me.distanceTo(p); if (d < bd) { bd = d; best = p; } }
+  if (!best) {
+    const def = mcData.blocksByName[name];
+    const b = def && bot.findBlock({ matching: def.id, maxDistance: 24 });
+    if (b) { registerStation(name, b.position); best = b.position; }
+  }
+  return best;
+}
+async function travelTo(pos, my, range = 2) { // long walks in 30-block hops (pathfinder is weak on far goals)
+  let fails = 0;
+  for (let hop = 0; hop < 30; hop++) {
+    await guard(my);
+    const me = bot.entity.position;
+    const d = me.distanceTo(pos);
+    if (d <= range + 1) return true;
+    let ok;
+    if (d <= 35) ok = await goTo(new GoalNear(pos.x, pos.y, pos.z, range), my, 30000);
+    else {
+      const k = 30 / d;
+      ok = await goTo(new GoalXZ(Math.floor(me.x + (pos.x - me.x) * k), Math.floor(me.z + (pos.z - me.z) * k)), my, 25000);
+    }
+    if (!ok) { await jiggle(); if (++fails >= 5) return false; }
+  }
+  return false;
+}
+async function makeStationItem(name, my) {
+  if (count(name) > 0) return true;
+  if (name === 'crafting_table') {
+    if (planksTotal() < 4 && !(await makePlanks(4, my))) { note('no wood for a crafting table (need 4 planks)'); return false; }
+    return craftOnce('crafting_table', my, false);
+  }
+  if (name === 'furnace') {
+    if (cobbleTotal() < 8 && !(await gatherCobble(8, my))) { note('no cobblestone for a furnace (need 8)'); return false; }
+    return craftOnce('furnace', my);
+  }
+  if (name === 'chest') {
+    if (planksTotal() < 8 && !(await makePlanks(8, my))) { note('no wood for a chest (need 8 planks)'); return false; }
+    return craftOnce('chest', my);
+  }
+  return craftOnce(name, my);
+}
+// Find (or make + place) a station, then walk right next to it. Returns the block or null.
+async function ensureStation(name, my) {
+  const maxD = name === 'crafting_table' ? 40 : name === 'furnace' ? 60 : 150;
+  let pos = nearestStation(name, maxD);
+  if (!pos) {
+    if (!(await makeStationItem(name, my))) return null;
+    const b = await placeNearby(name, my);
+    if (!b) return null;
+    registerStation(name, b.position);
+    if (name === 'crafting_table') S.placedTable = b.position.clone();
+    pos = b.position;
+  }
+  const dist = () => bot.entity.position.offset(0, 1.62, 0).distanceTo(pos.offset(0.5, 0.5, 0.5));
+  if (dist() > 3.2) {
+    if (bot.entity.position.distanceTo(pos) > 40) await travelTo(pos, my, 3);
+    await goTo(new GoalGetToBlock(pos.x, pos.y, pos.z), my, 20000);
+  }
+  if (dist() > 4.2) { note(`I couldn't walk up to my ${name}`); return null; }
+  return bot.blockAt(pos);
+}
+
+// --- placing blocks against neighbours (used for the house) ---
+async function placeBlockAt(cell, itemName, my) {
+  const cur = bot.blockAt(cell);
+  if (cur && cur.boundingBox === 'block') return true;
+  const item = invItems().find((i) => i.name === itemName);
+  if (!item) return false;
+  if (bot.entity.position.offset(0, 1.62, 0).distanceTo(cell.offset(0.5, 0.5, 0.5)) > 4.3) {
+    await goTo(new GoalNear(cell.x, cell.y, cell.z, 3), my, 10000);
+  }
+  const order = [[0, -1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0]];
+  for (const [dx, dy, dz] of order) {
+    const ref = bot.blockAt(cell.offset(dx, dy, dz));
+    if (!ref || ref.boundingBox !== 'block' || isLiquid(ref)) continue;
+    try {
+      await bot.equip(item, 'hand');
+      await bot.placeBlock(ref, new Vec3(-dx, -dy, -dz));
+    } catch (e) { /* maybe placed anyway */ }
+    await sleep(40);
+    const b = bot.blockAt(cell);
+    if (b && b.boundingBox === 'block') return true;
+    if (b && itemName.endsWith('torch') && b.name.endsWith('torch')) return true;
+  }
+  return false;
+}
+async function standCenter(h, my) {
+  const c = new Vec3(h.cx, h.y0 + 1, h.cz);
+  if (bot.entity.position.distanceTo(c.offset(0.5, 0, 0.5)) > 35) await travelTo(c, my, 2);
+  if (bot.entity.position.distanceTo(c.offset(0.5, 0, 0.5)) > 1.5) await goTo(new GoalBlock(c.x, c.y, c.z), my, 20000);
+}
+
+// --- building site ---
+function groundAt(x, z, aroundY) { // y of the top solid, non-tree block in a column (null = unusable)
+  for (let y = aroundY + 8; y >= aroundY - 8; y--) {
+    const b = bot.blockAt(new Vec3(x, y, z));
+    if (!b) return null;
+    if (isLiquid(b)) return null;
+    if (b.boundingBox === 'block' && !/(_log|_leaves|_wood)$/.test(b.name)) return y;
+  }
+  return null;
+}
+function findSite() {
+  const me = bot.entity.position.floored();
+  let best = null;
+  for (let dx = -12; dx <= 12; dx += 3) {
+    for (let dz = -12; dz <= 12; dz += 3) {
+      const cx = me.x + dx; const cz = me.z + dz;
+      const hs = []; let bad = false;
+      for (let x = cx - 3; x <= cx + 3 && !bad; x++) {
+        for (let z = cz - 3; z <= cz + 3; z++) {
+          const h = groundAt(x, z, me.y);
+          if (h === null) { bad = true; break; }
+          hs.push(h);
+        }
+      }
+      if (bad) continue;
+      hs.sort((a, b) => a - b);
+      const med = hs[Math.floor(hs.length / 2)];
+      const cost = hs.reduce((a, h) => a + Math.abs(h - med), 0) + Math.hypot(dx, dz) * 0.3;
+      if (!best || cost < best.cost) best = { cx, cz, y0: med, cost };
+    }
+  }
+  return best;
+}
+function houseCells(h) { // 5x5 outside, 3x3 inside, walls 3 high, roof, doorway on the +z side
+  const ring = []; const roof = [];
+  for (let x = h.cx - 2; x <= h.cx + 2; x++) {
+    for (let z = h.cz - 2; z <= h.cz + 2; z++) {
+      if (Math.abs(x - h.cx) === 2 || Math.abs(z - h.cz) === 2) {
+        for (let y = h.y0 + 1; y <= h.y0 + 3; y++) {
+          const doorway = x === h.cx && z === h.cz + 2 && y <= h.y0 + 2;
+          if (!doorway) ring.push(new Vec3(x, y, z));
+        }
+      }
+      roof.push(new Vec3(x, h.y0 + 4, z));
+    }
+  }
+  const edge = (c) => Math.max(Math.abs(c.x - h.cx), Math.abs(c.z - h.cz));
+  ring.sort((a, b) => a.y - b.y);
+  roof.sort((a, b) => edge(b) - edge(a));
+  return [...ring, ...roof];
+}
+async function prepSite(h, my) { // clear the volume and fill holes in the floor
+  const cells = [];
+  for (let x = h.cx - 2; x <= h.cx + 2; x++) {
+    for (let z = h.cz - 2; z <= h.cz + 2; z++) for (let y = h.y0 + 1; y <= h.y0 + 4; y++) cells.push(new Vec3(x, y, z));
+  }
+  let fails = 0;
+  for (const c of cells) {
+    check(my);
+    const b = bot.blockAt(c);
+    if (!b) { note('the building site is not loaded'); return false; }
+    if (b.boundingBox !== 'block') continue;
+    if (!(await mineBlockAt(c, my)) && ++fails > 6) { note('I cannot clear the building site'); return false; }
+  }
+  await lootNearby(my, 8, 20);
+  for (let y = h.y0 - 2; y <= h.y0; y++) {
+    for (let x = h.cx - 2; x <= h.cx + 2; x++) {
+      for (let z = h.cz - 2; z <= h.cz + 2; z++) {
+        const c = new Vec3(x, y, z);
+        const b = bot.blockAt(c);
+        if (b && b.boundingBox === 'block') continue;
+        const mat = pickBuildItem();
+        if (!mat) { note('out of building blocks'); return false; }
+        if (!(await placeBlockAt(c, mat, my))) fails++;
+      }
+    }
+  }
+  return fails <= 6;
+}
+async function buildHouse(h, my) {
+  const cells = houseCells(h);
+  const solid = (c) => { const b = bot.blockAt(c); return !!b && b.boundingBox === 'block'; };
+  for (let pass = 0; pass < 6; pass++) {
+    await standCenter(h, my);
+    const todo = cells.filter((c) => !solid(c));
+    if (!todo.length) return true;
+    let placed = 0;
+    for (let i = 0; i < todo.length; i++) {
+      check(my);
+      if (i % 12 === 11) { await guard(my); await standCenter(h, my); }
+      const mat = pickBuildItem();
+      if (!mat) { note('out of building blocks (a house needs about 75)'); return false; }
+      if (await placeBlockAt(todo[i], mat, my)) placed++;
+    }
+    if (!placed) break;
+  }
+  const left = cells.filter((c) => !solid(c)).length;
+  if (left) note(`the house still has ${left} blocks missing`);
+  return left === 0;
+}
+
+// --- furniture: table, furnace, chest, torch, bed, door ---
+function planksTypeWith(n) {
+  const t = {};
+  for (const it of invItems()) { const m = it.name.match(/^([a-z_]+)_planks$/); if (m) t[m[1]] = (t[m[1]] || 0) + it.count; }
+  return Object.keys(t).find((k) => t[k] >= n) || null;
+}
+async function craftDoor(my) {
+  if (!planksTypeWith(6) && !(await makePlanks(planksTotal() + 6, my))) return false;
+  const base = planksTypeWith(6);
+  const name = base && `${base}_door`;
+  if (!name || !mcData.itemsByName[name]) { note('no door recipe for my planks'); return false; }
+  return craftOnce(name, my);
+}
+async function craftHomeKit(my) { // everything the house needs, crafted BEFORE we start building
+  const logsNeeded = 26;
+  const eq = () => countRe(/_log$/) * 4 + planksTotal();
+  if (eq() < logsNeeded && !(await gatherLogs(countRe(/_log$/) + Math.ceil((logsNeeded - eq()) / 4), my))) {
+    note('not enough wood for the house furniture'); return false;
+  }
+  if (count('furnace') === 0 && !nearestStation('furnace', 6) && !(await makeStationItem('furnace', my))) return false;
+  if (count('chest') === 0 && !nearestStation('chest', 6)) await makeStationItem('chest', my);
+  if (canDoors() && !invItems().some((i) => /_door$/.test(i.name) && !i.name.startsWith('iron_'))) await craftDoor(my);
+  await restockTorches(my);
+  await recallTable(my, true);                       // get the temporary table back
+  if (count('crafting_table') === 0 && !nearestStation('crafting_table', 6)) await makeStationItem('crafting_table', my);
+  return true;
+}
+async function placeHomeBed(my) {
+  const h = S.home;
+  const item = invItems().find((i) => /_bed$/.test(i.name));
+  const foot = new Vec3(h.cx - 1, h.y0 + 1, h.cz - 1);
+  const head = foot.offset(0, 0, 1);
+  const cur = bot.blockAt(foot);
+  if (cur && /_bed$/.test(cur.name)) { h.bed = true; saveState(); return true; }
+  if (!item) return false;
+  await standCenter(h, my);
+  try {
+    await bot.equip(item, 'hand');
+    await bot.lookAt(head.offset(0.5, 0.5, 0.5), true);
+    await bot.placeBlock(bot.blockAt(foot.offset(0, -1, 0)), new Vec3(0, 1, 0));
+  } catch (e) { note(`bed placement: ${e.message}`); }
+  await sleep(200);
+  const b = bot.blockAt(foot);
+  h.bed = !!(b && /_bed$/.test(b.name));
+  saveState();
+  return h.bed;
+}
+async function placeDoor(h, my) {
+  const cell = new Vec3(h.cx, h.y0 + 1, h.cz + 2);
+  const cur = bot.blockAt(cell);
+  if (cur && /_door$/.test(cur.name)) return true;
+  let item = invItems().find((i) => /_door$/.test(i.name) && !i.name.startsWith('iron_'));
+  if (!item && (await craftDoor(my))) item = invItems().find((i) => /_door$/.test(i.name) && !i.name.startsWith('iron_'));
+  if (!item) return false;
+  await goTo(new GoalBlock(h.cx, h.y0 + 1, h.cz + 1), my, 10000);
+  try {
+    await bot.equip(item, 'hand');
+    await bot.lookAt(cell.offset(0.5, 0.5, 0.5), true);
+    await bot.placeBlock(bot.blockAt(cell.offset(0, -1, 0)), new Vec3(0, 1, 0));
+  } catch (e) { note(`door placement: ${e.message}`); }
+  await sleep(200);
+  const b = bot.blockAt(cell);
+  return !!b && /_door$/.test(b.name);
+}
+async function furnishHome(my) {
+  const h = S.home; const y = h.y0 + 1;
+  const spots = { crafting_table: new Vec3(h.cx + 1, y, h.cz - 1), furnace: new Vec3(h.cx + 1, y, h.cz), chest: new Vec3(h.cx, y, h.cz - 1) };
+  await standCenter(h, my);
+  for (const name of STATIONS) {
+    const cell = spots[name];
+    const cur = bot.blockAt(cell);
+    if (cur && cur.name === name) { registerStation(name, cell); continue; }
+    if (count(name) === 0 && !(await makeStationItem(name, my))) continue;
+    if (await placeBlockAt(cell, name, my)) registerStation(name, cell);
+  }
+  const torchCell = new Vec3(h.cx + 1, y, h.cz + 1);
+  const tb = bot.blockAt(torchCell);
+  if (count('torch') > 0 && tb && tb.boundingBox === 'empty') await placeBlockAt(torchCell, 'torch', my);
+  if (!h.bed) { if (!hasBed()) await makeBed(my); if (hasBed()) await placeHomeBed(my); }
+  if (canDoors()) await placeDoor(h, my);
+  saveState();
+}
+async function gatherBuildBlocks(goal, my) {
+  let fails = 0;
+  while (buildStock() < goal) {
+    await guard(my);
+    const before = buildStock();
+    if (!(await gatherCobble(cobbleTotal() + 12, my)) && buildStock() === before) {
+      if (!(await mineDirt(12, my))) { if (++fails >= 2) return false; }
+    }
+  }
+  return true;
+}
+async function mineDirt(n, my) {
+  const ids = idsOf(['dirt', 'grass_block']);
+  let mined = 0; let fails = 0;
+  while (mined < n && fails < 6) {
+    await guard(my);
+    const ps = bot.findBlocks({ matching: ids, maxDistance: 16, count: 20 }).filter((p) => !S.bad.has(vkey(p)) && isExposed(p) && !hazardNear(p));
+    if (!ps.length) { fails++; await explore(my, 20); continue; }
+    if (await mineBlockAt(ps[0], my)) mined++; else S.bad.add(vkey(ps[0]));
+  }
+  return mined > 0;
+}
+async function stageHome(my) {
+  if (S.home && !homeOk()) S.home = null;
+  if (!S.home || !S.home.complete) {
+    if (buildStock() < 90 && !(await gatherBuildBlocks(90, my))) { note('not enough building blocks for a house'); return false; }
+    if (!(await craftHomeKit(my))) return false;
+    if (!S.home) {
+      if (bot.entity.position.y < 55 && !(await goToSurface(my))) { note('I need to be on the surface to build a house'); return false; }
+      const site = findSite() || { cx: Math.floor(bot.entity.position.x), cz: Math.floor(bot.entity.position.z), y0: Math.floor(bot.entity.position.y) - 1 };
+      S.home = { cx: site.cx, cz: site.cz, y0: site.y0, complete: false, bed: false };
+      saveState();
+      say(`Building a house at ${site.cx} ${site.y0 + 1} ${site.cz}.`);
+    }
+    if (!(await prepSite(S.home, my))) return false;
+    if (!(await buildHouse(S.home, my))) return false;
+  }
+  await furnishHome(my);
+  S.home.complete = true;
+  saveState();
+  say('My house is ready!');
+  return true;
+}
+async function cmdBuild(my) {
+  S.skipUntil.home = 0; S.stageFails.home = 0;
+  const ok = await stageHome(my);
+  if (!ok) say(`The house isn't finished: ${lastNote()}`);
+}
+async function cmdHome(my) {
+  if (!homeOk()) return say("I don't have a house yet. Tell me to build one.");
+  await travelTo(homeCenter(), my, 1);
+  return say('Home sweet home.');
+}
+async function cmdPlace(a, my) {
+  const t = norm(a.target);
+  if (!t) return say('Place what?');
+  if (STATIONS.includes(t)) {
+    const ok = await craftSmart(t, 1, my);
+    return say(ok ? `Placed a ${t}.` : `I couldn't place a ${t}: ${lastNote()}`);
+  }
+  if (t === 'bed') {
+    let item = invItems().find((i) => /_bed$/.test(i.name));
+    if (!item && (await makeBed(my))) item = invItems().find((i) => /_bed$/.test(i.name));
+    if (!item) return say("I don't have a bed (3 wool + 3 planks).");
+    return say((await placeBed(item, my)) ? 'Bed placed.' : "I couldn't find room for a bed.");
+  }
+  if (!count(t)) return say(`I don't have ${t}.`);
+  return say((await placeNearby(t, my)) ? `Placed ${t}.` : "I couldn't find a spot.");
+}
+async function storeItems(my) {
+  const pos = nearestStation('chest', 150);
+  if (!pos) return say("I don't have a chest yet.");
+  await travelTo(pos, my, 2);
+  const block = bot.blockAt(pos);
+  if (!block || block.name !== 'chest') return say('My chest is gone.');
+  const chest = await bot.openContainer(block);
+  let moved = 0;
+  let cobbleExtra = Math.max(0, count('cobblestone') - 64);
+  try {
+    for (const it of invItems()) {
+      let n = 0;
+      if (JUNK.has(it.name)) n = it.count;
+      else if (it.name === 'cobblestone' && cobbleExtra > 0) { n = Math.min(it.count, cobbleExtra); cobbleExtra -= n; }
+      if (n > 0) { try { await chest.deposit(it.type, null, n); moved += n; } catch (e) { note(`chest deposit: ${e.message}`); break; } }
+    }
+  } finally { try { chest.close(); } catch (e) { /* ignore */ } }
+  return say(moved ? `Stored ${moved} items in my chest.` : 'Nothing to store.');
+}
+async function idleThink() { // everything on the checklist is done: let Groq pick something useful
+  const r = await askGroq('IDLE: all my survival goals are done. Choose 1-2 useful actions for me (mine diamonds/gold/redstone, hunt, store items in the chest, ores...). Do not use stop, tp, drop or auto.');
+  if (!r) return;
+  const acts = sanitize(r.actions).filter((a) => !['stop', 'tp', 'drop', 'auto_off', 'auto_on'].includes(a.action));
+  if (typeof r.say === 'string') say(r.say);
+  if (acts.length) S.queue = acts;
+}
+
 // --------------------------------------------------------- survival extras --
 const PROTECTED = new Set(['villager', 'wandering_trader', 'iron_golem', 'wolf', 'cat', 'ocelot', 'horse', 'donkey',
   'mule', 'llama', 'parrot', 'axolotl', 'allay', 'armadillo', 'camel', 'fox', 'panda']);
@@ -858,7 +1269,9 @@ const hasBed = () => invItems().some((i) => /_bed$/.test(i.name));
 function statusLine() {
   const p = bot.entity.position;
   return `HP ${Math.round(bot.health)}/20, food ${bot.food}/20, at ${Math.round(p.x)} ${Math.round(p.y)} ${Math.round(p.z)}, `
-    + `doing: ${S.runningAuto ? S.lastStage : S.current}, auto ${S.auto ? 'on' : 'off'}.`;
+    + `doing: ${S.runningAuto ? S.lastStage : S.current}, auto ${S.auto ? 'on' : 'off'}`
+    + (S.home ? `, home ${S.home.cx} ${S.home.y0 + 1} ${S.home.cz}${S.home.complete ? '' : ' (building)'}` : '')
+    + (S.notes.length ? `. Last problem: ${lastNote()}` : '.');
 }
 
 // --- self protection ---
@@ -938,6 +1351,12 @@ async function placeBed(item, my) {
 }
 async function doSleep(my, verbose = false) {
   if (!isNight()) { if (verbose) say("It's not night yet."); return false; }
+  if (S.home && S.home.complete && homeOk()) { // sleep in my own house when I have one
+    const hc = homeCenter();
+    const d = bot.entity.position.distanceTo(hc);
+    if (d > 5 && d < 400) await travelTo(hc, my, 1);
+    if (!S.home.bed && hasBed()) await placeHomeBed(my);
+  }
   let bed = bot.findBlock({ matching: BED_IDS, maxDistance: 24 });
   let placedPos = null;
   if (!bed) {
@@ -984,18 +1403,19 @@ async function getWool(my) {
   return best() >= 3;
 }
 async function stageBed(my) {
-  if (hasBed()) return true;
+  if (haveBed()) return true;
   if (!(await getWool(my))) return false;
   if (!(await makeBed(my))) return false;
   return hasBed();
 }
 
 // --- food: hunting, cooking, eating ---
-async function cookRaw(my) {
-  if (RAW_FOOD.reduce((a, n) => a + count(n), 0) < 2) return;
-  const haveFurnace = !!bot.findBlock({ matching: mcData.blocksByName.furnace.id, maxDistance: 20 }) || count('furnace') > 0;
-  if ((!haveFurnace && cobbleTotal() < 8) || !pickFuel(1)) return;
+async function cookRaw(my, force = false) {
+  if (RAW_FOOD.reduce((a, n) => a + count(n), 0) < (force ? 1 : 2)) { if (force) note('I have no raw food to cook'); return false; }
+  if (!nearestStation('furnace', 120) && count('furnace') === 0 && cobbleTotal() < 8) { note('want to cook but I have no furnace and under 8 cobblestone'); return false; }
+  if (!pickFuel(1) && !(await gatherLogs(countRe(/_log$/) + 2, my))) { note('want to cook but I have no fuel'); return false; }
   for (const n of RAW_FOOD) if (count(n) > 0) await smelt(n, count(n), my);
+  return true;
 }
 async function cmdHunt(a, my) {
   const t = norm(a.target);
@@ -1091,7 +1511,8 @@ async function stageDiamond(my) {
 const STAGES = [
   { name: 'wooden tools', done: () => toolTier('pickaxe') >= 0 && toolTier('sword') >= 0 && toolTier('axe') >= 0, run: stageWooden },
   { name: 'stone tools', done: () => toolTier('pickaxe') >= 1 && toolTier('sword') >= 1 && toolTier('axe') >= 1, run: stageStone },
-  { name: 'bed', done: hasBed, run: stageBed },
+  { name: 'bed', done: haveBed, run: stageBed },
+  { name: 'home', done: () => !!(S.home && S.home.complete), run: stageHome },
   { name: 'iron tools', done: () => toolTier('pickaxe') >= 2 && toolTier('sword') >= 2, run: stageIron },
   { name: 'iron armor', done: () => armorComplete(4), run: stageArmor },
   { name: 'diamond tools', done: () => toolTier('pickaxe') >= 3 && toolTier('sword') >= 3, run: stageDiamond },
@@ -1099,9 +1520,23 @@ const STAGES = [
 async function autoStep(my) {
   S.runningAuto = true;
   try {
-    if (isNight() && hasBed() && Date.now() > S.nextSleepTry) {
+    if (isNight() && haveBed() && Date.now() > S.nextSleepTry) {
       if (S.lastStage !== 'sleep') { S.lastStage = 'sleep'; say('Night time, going to bed.'); }
       if (!(await doSleep(my))) S.nextSleepTry = Date.now() + 60000;
+      return;
+    }
+    if (Date.now() > S.nextCook && RAW_FOOD.some((n) => count(n) >= 2)) {
+      S.nextCook = Date.now() + 60000;
+      if (await cookRaw(my)) return;
+    }
+    if (bot.inventory.emptySlotCount() < 4 && Date.now() > S.nextStore) {
+      S.nextStore = Date.now() + 120000;
+      if (nearestStation('chest', 150)) { await storeItems(my); return; }
+    }
+    if (S.home && S.home.complete && !S.home.bed && hasBed() && Date.now() > S.nextUpkeep) { // new bed -> put it in the house
+      S.nextUpkeep = Date.now() + 90000;
+      await travelTo(homeCenter(), my, 1);
+      await placeHomeBed(my);
       return;
     }
     if (foodCount() < 4 && bot.food <= 16 && Date.now() > S.nextHunt) {
@@ -1115,22 +1550,25 @@ async function autoStep(my) {
       let ok = false;
       try { ok = (await st.run(my)) && st.done(); } catch (e) {
         if (e instanceof Cancel) throw e;
-        log('[stage error]', st.name, e.message);
+        log('[stage error]', st.name, e.stack || e.message);
+        note(`error in ${st.name}: ${e.message}`);
       }
       if (ok) { S.stageFails[st.name] = 0; return; }
       const f = (S.stageFails[st.name] = (S.stageFails[st.name] || 0) + 1);
       log(`[auto] ${st.name} failed (${f})`);
+      say(`${st.name} problem: ${lastNote()}`);
       if (f >= 4) { S.skipUntil[st.name] = Date.now() + 600000; S.stageFails[st.name] = 0; say(`Skipping ${st.name} for now.`); }
       await explore(my, 30);
       return;
     }
-    if (S.lastStage !== 'idle') { S.lastStage = 'idle'; say('Survival checklist complete! Tell me what to do next.'); }
+    if (S.lastStage !== 'idle') { S.lastStage = 'idle'; say('Survival checklist complete!'); }
+    if (Date.now() > S.nextThink) { S.nextThink = Date.now() + 120000; await idleThink(); }
     await sleepGuard(2000, my);
   } finally { S.runningAuto = false; }
 }
 
 // ------------------------------------------------------------- commands -----
-const ALLOWED = new Set(['follow', 'come', 'stop', 'mine', 'craft', 'smelt', 'ores', 'fight', 'pickup', 'tp', 'drop', 'inv', 'status', 'sleep', 'hunt', 'eat', 'auto_on', 'auto_off']);
+const ALLOWED = new Set(['follow', 'come', 'stop', 'mine', 'craft', 'smelt', 'ores', 'fight', 'pickup', 'tp', 'drop', 'inv', 'status', 'sleep', 'hunt', 'eat', 'build', 'home', 'place', 'cook', 'store', 'auto_on', 'auto_off']);
 const norm = (s) => String(s || '').toLowerCase().trim().replace(/^minecraft:/, '').replace(/\s+/g, '_');
 
 async function cmdMine(a, my) {
@@ -1164,9 +1602,17 @@ async function craftSmart(name, n, my) {
   if (name === 'sticks' || name === 'stick') return ensureSticks(count('stick') + n, my);
   if (TOOL_RE.test(name)) { for (let i = 0; i < n; i++) if (!(await craftTool(name, my))) return false; return true; }
   if (!mcData.itemsByName[name]) return false;
-  if (name === 'crafting_table' && !(await makePlanks(4 * n, my))) return false;
-  if (name === 'chest' && !(await makePlanks(8 * n, my))) return false;
-  if (name === 'furnace' && cobbleTotal() < 8 * n && !(await gatherCobble(8 * n, my))) return false;
+  if (STATIONS.includes(name)) { // "craft furnace" = make it AND put it down
+    let placed = 0;
+    for (let i = 0; i < n; i++) {
+      if (!(await makeStationItem(name, my))) break;
+      const b = await placeNearby(name, my);
+      if (!b) break;
+      registerStation(name, b.position);
+      placed++;
+    }
+    return placed > 0;
+  }
   const goal = count(name) + n;
   for (let g = 0; count(name) < goal && g < 64; g++) if (!(await craftOnce(name, my))) break;
   return count(name) >= goal;
@@ -1263,6 +1709,11 @@ async function runAction(a) {
       case 'sleep': if (!(await doSleep(my, true))) say("I couldn't sleep right now."); break;
       case 'hunt': await cmdHunt(a, my); break;
       case 'eat': await cmdEat(); break;
+      case 'build': await cmdBuild(my); break;
+      case 'home': await cmdHome(my); break;
+      case 'place': await cmdPlace(a, my); break;
+      case 'cook': say((await cookRaw(my, true)) ? 'Done cooking.' : `I can't cook: ${lastNote()}`); break;
+      case 'store': await storeItems(my); break;
       default: break;
     }
   } catch (e) {
@@ -1293,6 +1744,11 @@ Allowed actions (use an empty list for plain conversation):
 {"action":"sleep"} sleep in a bed (night only)
 {"action":"hunt","target":"optional animal","count":N} hunt animals and cook the meat
 {"action":"eat"} eat now
+{"action":"build"} build a small house with bed, crafting table, furnace and chest
+{"action":"home"} walk home
+{"action":"place","target":"crafting_table|furnace|chest|bed|torch|<item>"} make (if needed) and put it down
+{"action":"cook"} cook raw food in a furnace
+{"action":"store"} put junk in the chest
 {"action":"auto_on"} / {"action":"auto_off"} autonomous survival mode
 Never invent other actions. Item/block names use Minecraft ids with underscores. You get a STATE line with health, food, position and inventory.`;
 
@@ -1454,6 +1910,7 @@ function onDeath() {
 function launch() {
   const run = ++runId;
   resetState();
+  loadState();
   log(`[launch] connecting to ${CONFIG.host}:${CONFIG.port} as ${CONFIG.username}`);
   bot = mineflayer.createBot({
     host: CONFIG.host, port: CONFIG.port, username: CONFIG.username,
@@ -1494,4 +1951,10 @@ function launch() {
 
 process.on('unhandledRejection', (e) => log('[unhandledRejection]', e && e.message ? e.message : e));
 process.on('uncaughtException', (e) => log('[uncaughtException]', e && e.stack ? e.stack : e));
-launch();
+if (require.main === module) launch();
+module.exports = {
+  __test: {
+    S, resetState, stageHome, findSite, houseCells, buildHouse, prepSite, furnishHome, ensureStation, nearestStation,
+    placeBlockAt, cookRaw, setBot(b, reg) { bot = b; mcData = reg; moves = { canOpenDoors: true }; BED_IDS = []; },
+  },
+};
