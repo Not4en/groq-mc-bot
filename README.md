@@ -8,7 +8,7 @@ An autonomous Minecraft survival AI teammate powered by Mineflayer and Groq (`12
 
 ## Quick Install (Android Termux / Linux / Mac)
 ```bash
-git clone https://github.com
+git clone https://github.com/Not4en/groq-mc-bot.git
 cd groq-mc-bot
 bash install.sh
 ```
