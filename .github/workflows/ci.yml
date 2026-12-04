@@ -1,0 +1,37 @@
+name: CI Check
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies and verify syntax
+        run: |
+          npm install
+          node --check groq_bot.cjs
+          bash -n install.sh
+          node -e "JSON.parse(require('fs').readFileSync('keys.example.json', 'utf8'))"
+
+      - name: Security check (ensure no secret keys.json is committed)
+        run: |
+          if [ -f keys.json ]; then
+            echo "ERROR: keys.json must not be committed!"
+            exit 1
+        
+          fi
