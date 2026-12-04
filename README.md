@@ -65,4 +65,4 @@ The bot responds to commands such as `auto on`, `auto off`, `follow me`, `come h
 
 ## Credits
 
-Created by Not4en. If you share, showcase, fork, or modify this project, please give proper credit and link to the `Not4en/groq-mc-bot` repository
+Created by NotRen. If you share, showcase, fork, or modify this project, attribution and a link to the `Not4en/groq-mc-bot` repository are appreciated.
