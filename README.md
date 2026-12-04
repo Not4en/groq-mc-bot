@@ -1,30 +1,62 @@
-# GroqAI — Autonomous Minecraft 1.21.4 Teammate
+# GroqAI Minecraft Bot
 
-An autonomous Minecraft survival AI bot built with **Mineflayer** and powered by **Groq LLM**. `GroqAI` plays alongside you like a real survival teammate—chopping wood, crafting and upgrading tools, smelting ores, mining diamonds, hunting mobs, eating food, and responding to natural in-game chat commands.
+GroqAI is a Minecraft 1.21.4 survival bot built with Mineflayer. It can gather and craft items, mine, fight mobs, follow its owner, and respond to in-game chat commands using the Groq API
 
-## Important: API Key Setup
-* This repository **does not** include an API key.
-* Get your own **free Groq API key** from **://groq.com**.
-* Never share or commit your `keys.json` file publicly.
+## Requirements
 
-## Quick Install (Android Termux / Linux / Mac)
-Make sure your Minecraft **1.21.4** server (offline/cracked mode) is running on `127.0.0.1:25565`, then run:
+- Node.js with npm
+- A Minecraft 1.21.4 server reachable from the machine running the bot
+- A Groq API key
 
-```bash
-git clone https://github.com
-cd groq-mc-bot
-bash install.sh
-```
-When prompted, paste your Groq API key (`gsk_...`) and `GroqAI` will join your server automatically!
+## Setup
 
-## In-Game Chat Commands
-* `auto on` / `auto off` — Toggle autonomous survival mode
-* `follow me` / `come here` / `stop` — Movement control
-* `chop wood` / `mine stone` / `find diamonds` — Gathering & mining
-* `craft tools` / `smelt iron` — Tool progression & smelting
-* `kill mobs` / `pickup` / `inv` — Combat & inventory
+1. Install the dependencies:
 
-## Credits & License
-Created by **Not4en**.  
-If you share, showcase, fork, or modify this project in videos, servers, or repositories, **please give proper credit** and link back to this repository (`Not4en/groq-mc-
-bot`).
+   ```sh
+   npm install
+   ```
+
+2. Create `config.json` by copying the example:
+
+   ```sh
+   cp config.json.example config.json
+   ```
+
+3. Edit `config.json` for your server address, bot name, owner name, model, and other settings
+
+4. Set your Groq API key in one of these ways:
+
+   - Put it in `keys.json` (rename `keys.json.example` to `keys.json`) as `{"GROQCLOUD_API_KEY":"your-key"}`
+   - Set the `GROQCLOUD_API_KEY` environment variable
+
+   `keys.json` is ignored by Git. Do not share or commit your API key
+
+5. Start the bot:
+
+   ```sh
+   node groq_bot.cjs
+   ```
+
+The included `install.sh` can also install dependencies and guide you through initial setup on Termux or Linux
+
+## Configuration
+
+`config.json.example` lists every supported setting. Copy it to `config.json`, then edit the values. The configuration file is JSON, so leave out comments and make sure strings use double quotes
+
+| Setting                       | Purpose                                          |
+|-------------------------------|--------------------------------------------------|
+| `host`, `port`                | Minecraft server address                         |
+| `username`, `version`         | Bot account name and Minecraft version           |
+| `owner`                       | Player allowed to control the bot                |
+| `model`, `groqUrl`            | Groq model and API endpoint                      |
+| `thinkTimeout`, `tickTimeout` | Pathfinder work limits                           |
+| `autoStart`                   | Start autonomous mode after joining              |
+| `reconnectDelay`              | Delay before reconnect attempts, in milliseconds |
+
+## Chat commands
+
+The bot responds to commands such as `auto on`, `auto off`, `follow me`, `come here`, `stop`, `chop wood`, `mine stone`, `find diamonds`, `craft tools`, `smelt iron`, `kill mobs`, `pickup`, and `inv`
+
+## Credits
+
+Created by Not4en. If you share, showcase, fork, or modify this project, please give proper credit and link to the `Not4en/groq-mc-bot` repository
