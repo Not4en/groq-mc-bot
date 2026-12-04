@@ -17,19 +17,7 @@ const { Vec3 } = require('vec3');
 const { GoalNear, GoalBlock, GoalGetToBlock, GoalFollow, GoalXZ } = goals;
 
 // ------------------------------------------------------------------ config --
-const CONFIG = {
-  host: '127.0.0.1',
-  port: 25565,
-  username: 'GroqAI',
-  version: '1.21.4',
-  owner: 'NotColdy',
-  model: 'openai/gpt-oss-120b',
-  groqUrl: 'https://api.groq.com/openai/v1/chat/completions',
-  thinkTimeout: 2000, // ms the pathfinder may think (default 5000) - low = less lag
-  tickTimeout: 20,    // ms of A* work per game tick (default 40)
-  autoStart: false,   // start in autonomous mode right after spawn
-  reconnectDelay: 5000,
-};
+const CONFIG = JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8'));
 
 function loadKey() {
   try {
